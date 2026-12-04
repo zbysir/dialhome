@@ -76,7 +76,7 @@ What to watch:
 
 - **dialhome on 443 itself**: nothing more to do, every registered name is routed.
 - **Behind Traefik / nginx**: the proxy must pass these names through as TLS (TCP passthrough). One wildcard rule covers
-  every future host, e.g. Traefik `HostSNIRegexp(`^[a-z0-9-]+\.peer\.example\.com$`)` with `tls.passthrough=true`.
+  every future host, e.g. Traefik `` HostSNIRegexp(`^[a-z0-9-]+\.peer\.example\.com$`) `` with `tls.passthrough=true`.
   Names the relay doesn't know are still dropped by dialhome. An HTTP router on the same name wins over the TCP one,
   so don't have both. To give the host the real client address (per-IP rate limits), turn on the PROXY header on both
   sides (`DIALHOME_PROXY_PROTOCOL=1` and the proxy's `proxyProtocol`).

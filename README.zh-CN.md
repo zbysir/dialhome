@@ -68,7 +68,7 @@ Gerdr 控制端直接连中继自己的地址，认的是配对时记下的主�
 
 - **dialhome 自己占着 443**：不用再做什么，登记过的名字都会转发。
 - **前面有 Traefik / nginx**：要把这些名字按 TLS 原样透传（TCP 透传）。写一条通配规则，以后加主机都不用再改，比如 Traefik 的
-  `HostSNIRegexp(`^[a-z0-9-]+\.peer\.example\.com$`)` 加 `tls.passthrough=true`。没登记过的名字照样被 dialhome 断开。
+  `` HostSNIRegexp(`^[a-z0-9-]+\.peer\.example\.com$`) `` 加 `tls.passthrough=true`。没登记过的名字照样被 dialhome 断开。
   同一个名字上有 http 路由的话会压过 TCP 透传，两样别同时有。想让主机拿到真实来源 IP（按 IP 限速），两边都开 PROXY 头
   （`DIALHOME_PROXY_PROTOCOL=1`，以及前面那层的 `proxyProtocol`）。
 - **中继的 TLS 端口不是 443**：告诉主机实际的地址（`gerdr host relay … --addr relay.example.com:8443`，或者表单里的
