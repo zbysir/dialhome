@@ -53,6 +53,29 @@ docker exec dialhome dialhome admin init
 
 改名之前的 `HERDR_RELAY_*` 照样认（两个都给时新的优先），老的 `~/.herdr-relay` 目录在、新的不在时沿用老的。
 
+## 不用域名的主机（Gerdr 控制 Gerdr）
+
+主机的名字平常要配 DNS、要有证书，都是为了浏览器：手机得靠这个名字找到中继，还要认主机为这个名字出示的证书。
+如果来连的只有另一台 Gerdr（一台电脑操作另一台的会话），这两样都用不上：中继按 TLS 握手里的名字转发、从不去解析它，
+Gerdr 控制端直接连中继自己的地址，认的是配对时记下的主机自签证书。所以这种主机可以登记**任意名字，不用 DNS 记录、不用证书**：
+
+1. 名字起在自己的域名下面，比如 `*.peer.example.com`（DNS 里什么都不用加；用自己的域名只是免得和别人的真实域名混淆）。
+   照常为每台主机出邀请码：`dialhome invite mac.peer.example.com`。
+2. 在那台电脑上：Gerdr → 设置 → 远程访问 → 其他电脑 →「让别的电脑控制这台」→「接入中继」（中继地址、名字、邀请码），
+   或者 `gerdr host relay https://relay.example.com mac.peer.example.com <邀请码>`。之后出的配对码就会带控制端经中继连过来。
+
+注意事项：
+
+- **dialhome 自己占着 443**：不用再做什么，登记过的名字都会转发。
+- **前面有 Traefik / nginx**：要把这些名字按 TLS 原样透传（TCP 透传）。写一条通配规则，以后加主机都不用再改，比如 Traefik 的
+  `HostSNIRegexp(`^[a-z0-9-]+\.peer\.example\.com$`)` 加 `tls.passthrough=true`。没登记过的名字照样被 dialhome 断开。
+  同一个名字上有 http 路由的话会压过 TCP 透传，两样别同时有。想让主机拿到真实来源 IP（按 IP 限速），两边都开 PROXY 头
+  （`DIALHOME_PROXY_PROTOCOL=1`，以及前面那层的 `proxyProtocol`）。
+- **中继的 TLS 端口不是 443**：告诉主机实际的地址（`gerdr host relay … --addr relay.example.com:8443`，或者表单里的
+  「中继的 TLS 端口不是 443？」）。
+- **名字**：要像一个正常的域名，不能是 IP，不能和中继自己的域名重复；主机填的名字要和出邀请码时的一模一样。
+- **中继主人能看到什么**：名字、两端的地址、什么时候连、传了多少。看不到内容，也插不进中间：控制端只认配对时记下的那张证书。
+
 ## 主机这一侧（给别的项目用）
 
 主机侧是一个 Go 包，herdr-web 和 gerdr 都直接 import：

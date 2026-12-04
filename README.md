@@ -58,6 +58,35 @@ From then on, invite hosts in the admin page at `https://relay.example.com/`. Th
 The old `HERDR_RELAY_*` names from before the rename still work (the new one wins when both are set), and the old
 `~/.herdr-relay` directory is still used when it exists and the new one doesn't.
 
+## Hosts that need no domain (Gerdr controlling Gerdr)
+
+The DNS record and the certificate a host's name normally needs are for browsers: a phone has to find the relay by
+that name and trust the certificate the host presents for it. When the only client is another Gerdr (one computer
+driving another's sessions), neither is needed. The relay routes by the name in the TLS handshake and never looks it
+up, and the console connects to the relay's own address and pins the host's self-signed certificate. So such a host
+can register **any name, with no DNS record and no certificate**:
+
+1. Pick names under a domain of yours, e.g. `*.peer.example.com` (nothing to add in DNS; a domain of your own just
+   keeps them from looking like someone else's). Invite each host as usual: `dialhome invite mac.peer.example.com`.
+2. On that computer: Gerdr → Settings → Remote access → Other computers → "Let another computer control this one"
+   → "join a relay" (relay address, the name, the invite code), or `gerdr host relay https://relay.example.com
+   mac.peer.example.com <invite>`. Pairing codes made after that lead consoles through the relay.
+
+What to watch:
+
+- **dialhome on 443 itself**: nothing more to do, every registered name is routed.
+- **Behind Traefik / nginx**: the proxy must pass these names through as TLS (TCP passthrough). One wildcard rule covers
+  every future host, e.g. Traefik `HostSNIRegexp(`^[a-z0-9-]+\.peer\.example\.com$`)` with `tls.passthrough=true`.
+  Names the relay doesn't know are still dropped by dialhome. An HTTP router on the same name wins over the TCP one,
+  so don't have both. To give the host the real client address (per-IP rate limits), turn on the PROXY header on both
+  sides (`DIALHOME_PROXY_PROTOCOL=1` and the proxy's `proxyProtocol`).
+- **Relay not taking TLS on 443**: tell the host where it does (`gerdr host relay … --addr relay.example.com:8443`,
+  or "Relay not taking TLS on port 443?" in the form).
+- **Names**: a DNS-style name, not an IP, not the relay's own domain; the host must give exactly the name the invite was
+  made for.
+- **What the relay owner sees**: the name, both ends' addresses, when and how much. Not the traffic, and they can't step
+  in between: the console accepts only the certificate it pinned when pairing.
+
 ## The host side (for other projects)
 
 The host side is a Go package; herdr-web and gerdr both import it directly:
