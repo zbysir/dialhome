@@ -1,0 +1,560 @@
+package connect
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math/big"
+	"net"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/pion/ice/v4"
+	"github.com/pion/stun/v4"
+	"github.com/quic-go/quic-go"
+)
+
+// ICE 交换用的邮箱消息种类。
+const (
+	kindOffer = "ice-offer" // 请求 {sid, ufrag, pwd} → 响应 {ufrag, pwd}
+	kindCand  = "ice-cand"  // 单向 {sid, c}；c 为 "" 表示收集完了
+)
+
+const (
+	iceTimeout   = 30 * time.Second // host 这边：从收到 offer 到 QUIC 连接可用（拨出方看 attempts）
+	maxSessions  = 64               // host 上连进来的会话
+	quicIdle     = 60 * time.Second
+	quicKeep     = 15 * time.Second
+	failedICE    = 25 * time.Second
+	disconnected = 8 * time.Second
+)
+
+type offer struct {
+	SID   string `json:"sid"`
+	Ufrag string `json:"ufrag"`
+	Pwd   string `json:"pwd"`
+}
+
+type answer struct {
+	Ufrag string `json:"ufrag"`
+	Pwd   string `json:"pwd"`
+}
+
+type candMsg struct {
+	SID string `json:"sid"`
+	C   string `json:"c"`
+}
+
+// session 是这台设备和另一台之间的一条 ICE + QUIC 连接。
+type session struct {
+	id    string
+	peer  string
+	agent *ice.Agent
+	tr    *quic.Transport
+	qc    *quic.Conn
+	ready chan struct{} // qc 设好或会话失败时关闭
+	// incoming：对方拨进来的（计入 maxSessions）
+	incoming bool
+	err      error
+	once     sync.Once
+	onDone   func()
+	mu       sync.Mutex // tr / qc 由建会话的 goroutine 设置，close 来读
+	closed   bool
+}
+
+// set 在 transport / 连接建好时记下来；这期间会话已经关了就返回 false（调用方再把刚建好的关掉）。
+func (s *session) set(tr *quic.Transport, qc *quic.Conn) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return false
+	}
+	if tr != nil {
+		s.tr = tr
+	}
+	if qc != nil {
+		s.qc = qc
+	}
+	return true
+}
+
+func (s *session) close() {
+	s.once.Do(func() {
+		s.mu.Lock()
+		s.closed = true
+		qc, tr, a := s.qc, s.tr, s.agent
+		s.mu.Unlock()
+		if qc != nil {
+			qc.CloseWithError(0, "")
+		}
+		if tr != nil {
+			tr.Close()
+		}
+		if a != nil {
+			a.Close()
+		}
+		if s.onDone != nil {
+			s.onDone()
+		}
+	})
+}
+
+func (c *Client) newAgent(nets []ice.NetworkType) (*ice.Agent, error) {
+	c.mu.Lock()
+	servers := c.ice
+	c.mu.Unlock()
+	var urls []*stun.URI
+	for _, s := range servers {
+		for _, u := range s.URLs {
+			uri, err := stun.ParseURI(u)
+			if err != nil {
+				continue
+			}
+			uri.Username, uri.Password = s.Username, s.Credential
+			urls = append(urls, uri)
+		}
+	}
+	failed, disc, keep := failedICE, disconnected, 2*time.Second
+	types := []ice.CandidateType{ice.CandidateTypeHost, ice.CandidateTypeServerReflexive, ice.CandidateTypeRelay}
+	if c.cfg.ForceRelay {
+		types = []ice.CandidateType{ice.CandidateTypeRelay}
+	}
+	return ice.NewAgent(&ice.AgentConfig{
+		Urls:           urls,
+		NetworkTypes:   nets,
+		CandidateTypes: types,
+		// mDNS 把 host 地址藏在 .local 名字后面，对方只有在同一个局域网里才解析得了。
+		// 这些地址只经控制面发给同一账号的设备。
+		MulticastDNSMode: ice.MulticastDNSModeDisabled,
+		// 链路本地 IPv6（fe80::）过不了路由器，而且在有虚拟机网桥的 Mac 上，同一个 fe80 地址会出现在好几个网卡上：
+		// 用它的候选对被选中后几秒就断（测试里大约五次有一次连不上）。全局地址和私有地址已经覆盖了所有真实的路径。
+		IPFilter: func(ip net.IP) bool { return !ip.IsLinkLocalUnicast() },
+		// 虚拟机和容器的网桥（OrbStack、Docker Desktop、Parallels、UTM）只通到本机里的客户机。
+		InterfaceFilter: func(name string) bool {
+			return !strings.HasPrefix(name, "bridge") && !strings.HasPrefix(name, "vmenet") && !strings.HasPrefix(name, "docker") &&
+				!strings.HasPrefix(name, "veth") && !strings.HasPrefix(name, "vnic")
+		},
+		FailedTimeout:       &failed,
+		DisconnectedTimeout: &disc,
+		KeepaliveInterval:   &keep,
+	})
+}
+
+// trickle 边收集边把这边的候选地址发给对方。
+func (c *Client) trickle(a *ice.Agent, peer, sid string) error {
+	return a.OnCandidate(func(cand ice.Candidate) {
+		m := candMsg{SID: sid}
+		if cand != nil {
+			m.C = cand.Marshal()
+		}
+		_ = c.notify(peer, kindCand, m)
+	})
+}
+
+func (c *Client) onCandidate(from string, d json.RawMessage) {
+	var m candMsg
+	if json.Unmarshal(d, &m) != nil {
+		return
+	}
+	c.mu.Lock()
+	s := c.sessions[m.SID]
+	c.mu.Unlock()
+	if s == nil || s.peer != from || m.C == "" {
+		return
+	}
+	cand, err := ice.UnmarshalCandidate(m.C)
+	if err != nil {
+		return
+	}
+	s.mu.Lock()
+	a := s.agent
+	s.mu.Unlock()
+	if a != nil {
+		_ = a.AddRemoteCandidate(cand)
+	}
+}
+
+// Dial 打开一条到账号里另一台设备的字节流，还没有会话就先建一个。
+// 这条流没有认证：要在里面跑应用自己钉住的 TLS。
+func (c *Client) Dial(ctx context.Context, device string) (net.Conn, error) {
+	s, err := c.sessionTo(ctx, device)
+	if err != nil {
+		return nil, err
+	}
+	st, err := s.qc.OpenStreamSync(ctx)
+	if err != nil {
+		s.close() // 会话已经死了：下次 Dial 再建新的
+		s, err = c.sessionTo(ctx, device)
+		if err != nil {
+			return nil, err
+		}
+		if st, err = s.qc.OpenStreamSync(ctx); err != nil {
+			return nil, err
+		}
+	}
+	return &streamConn{Stream: st, qc: s.qc}, nil
+}
+
+// Path 说明到某台设备的会话现在怎么走："direct"、"relay"（经 TURN），没有会话时是 ""。
+func (c *Client) Path(device string) string {
+	c.mu.Lock()
+	s := c.toDevice[device]
+	c.mu.Unlock()
+	if s == nil {
+		return ""
+	}
+	s.mu.Lock()
+	up, a := s.qc != nil && !s.closed, s.agent
+	s.mu.Unlock()
+	if !up {
+		return ""
+	}
+	p, err := a.GetSelectedCandidatePair()
+	if err != nil || p == nil {
+		return ""
+	}
+	if p.Local.Type() == ice.CandidateTypeRelay || p.Remote.Type() == ice.CandidateTypeRelay {
+		return "relay"
+	}
+	return "direct"
+}
+
+func (c *Client) sessionTo(ctx context.Context, device string) (*session, error) {
+	c.mu.Lock()
+	s := c.toDevice[device]
+	if s == nil {
+		s = &session{id: randToken(12), peer: device, ready: make(chan struct{})}
+		c.toDevice[device] = s
+		c.sessions[s.id] = s
+		s.onDone = func() {
+			c.mu.Lock()
+			if c.toDevice[device] == s {
+				delete(c.toDevice, device)
+			}
+			delete(c.sessions, s.id)
+			c.mu.Unlock()
+		}
+		c.mu.Unlock()
+		go c.establish(s)
+	} else {
+		c.mu.Unlock()
+	}
+	select {
+	case <-s.ready:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	if s.err != nil {
+		return nil, s.err
+	}
+	select {
+	case <-s.qc.Context().Done():
+		s.close()
+		return c.sessionTo(ctx, device)
+	default:
+	}
+	return s, nil
+}
+
+// attempts：一次拨号按顺序怎么试。pion 的 controlling agent 会提名回应了检查的最好那一对，之后一直提名它，
+// 不会换别的；如果这一对紧接着就不通了（Mac 自己的 IPv6 隐私地址、代理 TUN 和虚拟机网桥的地址都碰到过：
+// 测试里大约五个会话有一个建不起来），会话就建不起来。换一个新的 agent 从头来，通常能挑到能用的一对，
+// 所以一次拨号是试几次短的，而不是一次长的：先只用 IPv4（打洞和 TURN 反正都在这上面），
+// 再加上 IPv6，给只有 IPv6 通的网络。
+var attempts = []struct {
+	nets    []ice.NetworkType
+	timeout time.Duration
+}{
+	{[]ice.NetworkType{ice.NetworkTypeUDP4}, 6 * time.Second},
+	{[]ice.NetworkType{ice.NetworkTypeUDP4}, 6 * time.Second},
+	{[]ice.NetworkType{ice.NetworkTypeUDP4, ice.NetworkTypeUDP6}, 9 * time.Second},
+	{[]ice.NetworkType{ice.NetworkTypeUDP4, ice.NetworkTypeUDP6}, 9 * time.Second},
+}
+
+func (c *Client) establish(s *session) {
+	var err error
+	for _, at := range attempts {
+		if err = c.dialSession(s, at.nets, at.timeout); err == nil || c.ctx.Err() != nil {
+			break
+		}
+		c.cfg.Logf("connect: session to %s: %v; trying again", s.peer, err)
+	}
+	if err != nil {
+		s.err = err
+		close(s.ready)
+		s.close()
+		return
+	}
+	close(s.ready)
+	go func() {
+		<-s.qc.Context().Done()
+		s.close()
+	}()
+}
+
+// dialSession 试一次：新的 agent、新的会话 id（对方当成新会话），失败了就拆掉。
+func (c *Client) dialSession(s *session, nets []ice.NetworkType, timeout time.Duration) (err error) {
+	ctx, cancel := context.WithTimeout(c.ctx, timeout)
+	defer cancel()
+	a, err := c.newAgent(nets)
+	if err != nil {
+		return err
+	}
+	c.mu.Lock()
+	delete(c.sessions, s.id)
+	s.id = randToken(12)
+	c.sessions[s.id] = s
+	c.mu.Unlock()
+	s.mu.Lock()
+	s.agent = a
+	s.mu.Unlock()
+	var tr *quic.Transport
+	defer func() {
+		if err != nil {
+			if tr != nil {
+				tr.Close()
+			}
+			a.Close()
+			s.mu.Lock()
+			s.tr = nil
+			s.mu.Unlock()
+		}
+	}()
+	if err := c.trickle(a, s.peer, s.id); err != nil {
+		return err
+	}
+	ufrag, pwd, err := a.GetLocalUserCredentials()
+	if err != nil {
+		return err
+	}
+	// 先发 offer，它在路上时开始收集候选：邮箱保序，所以我们的候选到达时对方已经建好会话了。
+	wait, err := c.start(s.peer, kindOffer, offer{SID: s.id, Ufrag: ufrag, Pwd: pwd})
+	if err != nil {
+		return err
+	}
+	if err := a.GatherCandidates(); err != nil {
+		return err
+	}
+	var ans answer
+	if err := wait(ctx, &ans); err != nil {
+		return fmt.Errorf("the other device didn't answer: %w", err)
+	}
+	conn, err := a.Dial(ctx, ans.Ufrag, ans.Pwd)
+	if err != nil {
+		return fmt.Errorf("no path to the other device: %w", err)
+	}
+	tr = &quic.Transport{Conn: &icePacketConn{conn}}
+	if !s.set(tr, nil) {
+		return errors.New("closed")
+	}
+	qc, err := tr.Dial(ctx, conn.RemoteAddr(), &tls.Config{
+		// 故意不校验：见包注释。每条流里应用自己的 TLS 是钉住的。
+		InsecureSkipVerify: true,
+		NextProtos:         []string{ALPN},
+		MinVersion:         tls.VersionTLS13,
+	}, quicConfig())
+	if err != nil {
+		return err
+	}
+	if !s.set(nil, qc) {
+		qc.CloseWithError(0, "")
+		return errors.New("closed")
+	}
+	return nil
+}
+
+func quicConfig() *quic.Config {
+	return &quic.Config{MaxIdleTimeout: quicIdle, KeepAlivePeriod: quicKeep, MaxIncomingStreams: 1000,
+		HandshakeIdleTimeout: 10 * time.Second}
+}
+
+// onOffer：另一台设备要和这台（host）建会话。在读循环里跑，这样读到那台设备的候选之前会话就已经在了。
+func (c *Client) onOffer(from string, e envelope) {
+	var o offer
+	if json.Unmarshal(e.D, &o) != nil || o.SID == "" {
+		return
+	}
+	if !c.cfg.Serve {
+		c.respond(from, e, nil, errors.New("this device doesn't accept connections"))
+		return
+	}
+	c.mu.Lock()
+	n := 0
+	for _, s := range c.sessions {
+		if s.incoming {
+			n++
+		}
+	}
+	if n >= maxSessions || c.sessions[o.SID] != nil {
+		c.mu.Unlock()
+		c.respond(from, e, nil, errors.New("busy"))
+		return
+	}
+	c.mu.Unlock()
+	// 两种地址族都开：候选对只在同一族里配，所以这次用哪些网络由拨出方决定。
+	a, err := c.newAgent([]ice.NetworkType{ice.NetworkTypeUDP4, ice.NetworkTypeUDP6}) // 自己会拿 c.mu
+	if err != nil {
+		c.respond(from, e, nil, err)
+		return
+	}
+	s := &session{id: o.SID, peer: from, agent: a, ready: make(chan struct{}), incoming: true}
+	s.onDone = func() {
+		c.mu.Lock()
+		delete(c.sessions, s.id)
+		c.mu.Unlock()
+	}
+	c.mu.Lock()
+	c.sessions[o.SID] = s
+	c.mu.Unlock()
+	if err := c.trickle(a, from, o.SID); err != nil {
+		s.close()
+		c.respond(from, e, nil, err)
+		return
+	}
+	ufrag, pwd, err := a.GetLocalUserCredentials()
+	if err != nil {
+		s.close()
+		c.respond(from, e, nil, err)
+		return
+	}
+	c.respond(from, e, answer{Ufrag: ufrag, Pwd: pwd}, nil)
+	if err := a.GatherCandidates(); err != nil {
+		s.close()
+		return
+	}
+	go c.serveSession(s, o)
+}
+
+func (c *Client) serveSession(s *session, o offer) {
+	defer s.close()
+	ctx, cancel := context.WithTimeout(c.ctx, iceTimeout)
+	conn, err := s.agent.Accept(ctx, o.Ufrag, o.Pwd)
+	if err != nil {
+		cancel()
+		c.cfg.Logf("connect: session from %s: %v", s.peer, err)
+		return
+	}
+	tr := &quic.Transport{Conn: &icePacketConn{conn}}
+	if !s.set(tr, nil) {
+		cancel()
+		tr.Close()
+		return
+	}
+	ln, err := tr.Listen(serverTLS(), quicConfig())
+	if err != nil {
+		cancel()
+		return
+	}
+	qc, err := ln.Accept(ctx)
+	cancel()
+	if err != nil {
+		return
+	}
+	if !s.set(nil, qc) {
+		qc.CloseWithError(0, "")
+		return
+	}
+	for {
+		st, err := qc.AcceptStream(c.ctx)
+		if err != nil {
+			return
+		}
+		select {
+		case c.accept <- &streamConn{Stream: st, qc: qc}:
+		case <-c.ctx.Done():
+			st.CancelRead(0)
+			st.Close()
+			return
+		}
+	}
+}
+
+// Listener 交出其他设备打开到这台的流（Config.Serve）。和 relay.Start 的 listener 一样，出来的是原始字节：
+// 自己在上面终结 TLS。
+//
+// 关掉它只停这个 listener 的 Accept（http.Server.Close 会等这个），不关 Client。
+func (c *Client) Listener() net.Listener { return &listener{c: c, done: make(chan struct{})} }
+
+type listener struct {
+	c    *Client
+	done chan struct{}
+	once sync.Once
+}
+
+func (l *listener) Accept() (net.Conn, error) {
+	select {
+	case conn := <-l.c.accept:
+		return conn, nil
+	case <-l.c.ctx.Done():
+		return nil, net.ErrClosed
+	case <-l.done:
+		return nil, net.ErrClosed
+	}
+}
+func (l *listener) Close() error   { l.once.Do(func() { close(l.done) }); return nil }
+func (l *listener) Addr() net.Addr { return connectAddr("connect") }
+
+type connectAddr string
+
+func (a connectAddr) Network() string { return "connect" }
+func (a connectAddr) String() string  { return string(a) }
+
+// streamConn 把一条 QUIC 流包成 net.Conn。
+type streamConn struct {
+	*quic.Stream
+	qc *quic.Conn
+}
+
+func (s *streamConn) LocalAddr() net.Addr  { return s.qc.LocalAddr() }
+func (s *streamConn) RemoteAddr() net.Addr { return s.qc.RemoteAddr() }
+
+// Close 两个方向都关（QUIC 流的 Close 只结束写的一侧，对方再写就写给了一个已经不在的读者）。
+func (s *streamConn) Close() error {
+	s.Stream.CancelRead(0)
+	return s.Stream.Close()
+}
+
+// icePacketConn 把 ICE 连接（一条选中的路径，底下可能会换）装成 quic-go 要的报文 socket。
+// 所有包都发给「对方」、也都来自「对方」。
+type icePacketConn struct{ c *ice.Conn }
+
+func (p *icePacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
+	n, err := p.c.Read(b)
+	return n, p.c.RemoteAddr(), err
+}
+func (p *icePacketConn) WriteTo(b []byte, _ net.Addr) (int, error) { return p.c.Write(b) }
+func (p *icePacketConn) Close() error                              { return p.c.Close() }
+
+// SetReadBuffer / SetWriteBuffer：socket 是 pion 的，在 ICE agent 下面，轮不到我们定大小。有这两个方法，
+// quic-go 才不会每个会话都打一条 "is not a *net.UDPConn" 的日志。
+func (p *icePacketConn) SetReadBuffer(int) error            { return nil }
+func (p *icePacketConn) SetWriteBuffer(int) error           { return nil }
+func (p *icePacketConn) LocalAddr() net.Addr                { return p.c.LocalAddr() }
+func (p *icePacketConn) SetDeadline(t time.Time) error      { return p.c.SetDeadline(t) }
+func (p *icePacketConn) SetReadDeadline(t time.Time) error  { return p.c.SetReadDeadline(t) }
+func (p *icePacketConn) SetWriteDeadline(t time.Time) error { return p.c.SetWriteDeadline(t) }
+
+var (
+	serverTLSOnce sync.Once
+	serverTLSConf *tls.Config
+)
+
+// serverTLS：QUIC 要一张证书；临时自签的就行，反正没人校验（见包注释）。
+func serverTLS() *tls.Config {
+	serverTLSOnce.Do(func() {
+		k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: time.Now().Add(-time.Hour),
+			NotAfter: time.Now().Add(10 * 365 * 24 * time.Hour)}
+		der, _ := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &k.PublicKey, k)
+		serverTLSConf = &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: k}},
+			NextProtos: []string{ALPN}, MinVersion: tls.VersionTLS13}
+	})
+	return serverTLSConf
+}

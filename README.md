@@ -54,6 +54,12 @@ From then on, invite hosts in the admin page at `https://relay.example.com/`. Th
 | `DIALHOME_ACME_EMAIL` | Email used when dialhome gets its own certificate (optional) |
 | `DIALHOME_CONTROL_LISTEN` | When Traefik / nginx already holds 443: the control plane listens on a separate plain-HTTP port, and the proxy in front ends TLS and forwards to it |
 | `DIALHOME_PROXY_PROTOCOL` | `=1`: connections on the SNI port must carry a PROXY header (add it in the proxy in front when it passes TLS through); otherwise per-IP rate limits all land on the proxy |
+| `DIALHOME_GOOGLE_CLIENT_ID` / `DIALHOME_GOOGLE_CLIENT_SECRET` | Turns on Gerdr Connect (Google sign-in, hole punching between one account's computers; [docs/CONNECT.md](docs/CONNECT.md)). Redirect URI: `https://<DIALHOME_DOMAIN>/connect/callback` |
+| `DIALHOME_TURN_LISTEN` | Connect's STUN / TURN port (UDP + TCP), default `:3478` |
+| `DIALHOME_TURN_PUBLIC_IP` | The VPS's public IP for TURN relaying; without it only STUN runs |
+| `DIALHOME_TURN_PORTS` | UDP range for relaying, default `49152-65535` (open it in the firewall) |
+| `DIALHOME_TURN_SECRET` | Key for TURN credentials; generated into `turn.secret` in the data directory when unset |
+| `DIALHOME_ICE_URLS` | STUN / TURN URLs handed to devices (comma separated), default built from the domain and port above |
 
 The old `HERDR_RELAY_*` names from before the rename still work (the new one wins when both are set), and the old
 `~/.herdr-relay` directory is still used when it exists and the new one doesn't.

@@ -1,0 +1,115 @@
+# Gerdr Connect：Google 登录，同一账号的电脑打洞直连
+
+**一句话**：每台电脑用 Google 登录、拿一把自己的 Ed25519 钥匙；同一账号的两台电脑经控制面交换信令，
+用 ICE 打洞直连，打不通就走这台 VPS 上的 TURN 中继；上面跑 QUIC，每条流里是设备自己在配对时钉住的 TLS。
+样子照 Tailscale，差别在一点：**账号只让设备能敲门，不让它进门**——进门要主机屏幕上的 6 位配对码，
+而配对码以 PAKE 的方式跑，控制面和中继都看不到它，也看不到任何能离线去猜它的东西。
+
+客户端那一半（Gerdr 怎么用它、配对之后怎么拨）见 Gerdr 仓库的 docs/dev/CONNECT.md。这里讲服务端和协议。
+
+```
+设备 A ──wss── 控制面（/connect/*：Google 登录、设备表、邮箱）──wss── 设备 B
+   │                                                              │
+   └── ICE（host / STUN / TURN 候选）── QUIC ── 流 ── 设备自己钉住的 TLS ──┘
+```
+
+代码在 `connect/`：
+
+| 文件 | 内容 |
+|---|---|
+| proto.go | 路径、消息格式、版本串 |
+| server.go | 控制面：登录、注册、WebSocket（设备表 + 邮箱）、发 ICE 服务器和 TURN 凭据 |
+| store.go | 账号和设备存在 `<DIALHOME_DIR>/connect.json` |
+| turn.go | STUN / TURN（pion/turn） |
+| client.go | 设备端：登录、身份文件、长连接、请求 / 应答 |
+| session.go | 设备之间：ICE + QUIC，`Dial` / `Listener` |
+| connecttest/ | 给别的仓库写测试用：真控制面 + 假 Google |
+
+## 1. 谁能做什么（按「服务端已经被拿下」来设计）
+
+| 谁 | 手里有 | 被拿下时 |
+|---|---|---|
+| Google | 账号 | 能往账号里登一台新设备：它会出现在设备列表里，没有配对码进不了任何电脑 |
+| 控制面 | 账号、设备公钥、谁在线 | 和上面一样，外加元数据（谁、什么时候、哪些地址）；换掉 ICE 凭据也没用（钉住的 TLS 握手会失败） |
+| TURN 中继 | 什么都没有 | 密文和字节数 |
+| 一台设备 | 自己的私钥、别人发给它的设备凭据 | 那台设备本来就能做的事 |
+
+「同一账号自动互信」（Tailscale 和 T3 Connect 的默认做法）在这里**不做**：那样控制面或者一个被盗的 Google
+账号就等于每台电脑的 shell。2026-12-06 定的：每台新设备首次都要配对一次。
+
+## 2. 登录（loopback + PKCE）
+
+1. 设备在 `127.0.0.1:随机端口` 上听，生成 PKCE verifier，打开浏览器到
+   `/connect/login?port=…&challenge=…&state=…`。
+2. 控制面跳 Google（`openid email`，带 nonce），Google 跳回 `/connect/callback`。
+3. 控制面拿 code 去 Google 的 token 端点换 ID token。ID token 是从 Google 直接经 TLS 拿到的，按 OIDC Core
+   3.1.3.7 可以不验签名；照样查 iss、aud、exp、nonce、`email_verified`。
+4. 控制面发一个一次性 code（60 秒），跳回 `http://127.0.0.1:端口/callback`。
+5. 设备把 code + verifier + 公钥 POST 到 `/connect/register`，拿到设备 id。
+
+被别的程序截到 code 也没用：没有 verifier。同一把钥匙再登录一次沿用原来的设备 id（别的设备和它的配对才不会失效）。
+
+## 3. 长连接（`/connect/ws`）
+
+连上后服务端发 challenge，设备用私钥签 `gerdr-connect/1 ws <nonce>`。之后：
+
+- `hello`：设备 id、email、ICE 服务器（STUN + 这次的 TURN 凭据）。
+- `devices`：账号的设备列表，有变化就推。
+- `send` / `recv`：邮箱。**只在同一账号的设备之间转**，内容不看（ICE 信令、PAKE 消息都走这里）。
+- `remove` / `rename`。
+
+有限速，25 秒一次 ping。
+
+## 4. TURN
+
+- 凭据是 TURN REST 的格式：用户名 `<过期时间>:<设备 id>`，密码 `base64(HMAC-SHA1(secret, 用户名))`，
+  控制面和 TURN 共用 secret（`DIALHOME_TURN_SECRET`，不给就生成到 `turn.secret`）。
+- **不给内网中转**：目标是回环 / 私有 / 链路本地 / CGNAT 地址的一律拒。开放的 TURN 否则就是进 VPS 内网
+  （包括云厂商的元数据接口）的门。
+- 不给 `DIALHOME_TURN_PUBLIC_IP` 时只开 STUN，所有中转都拒：打不通的两台就连不上。
+
+## 5. 设备之间：ICE + QUIC
+
+- ICE（pion/ice）：关掉 mDNS 候选（`.local` 名字只有同一局域网能解析），滤掉链路本地 IPv6 和
+  bridge* / vmenet* / docker* / veth* / vnic* 这些虚拟机网桥。
+- **pion 的 controlling 一方选中一对就一直提名它**：那一对刚验证完就不通了（Mac 的 IPv6 临时地址、OrbStack 的
+  bridge100 都遇到过），这次就永远起不来，实测约五次失败一次。所以分几次短的尝试，每次新的 agent：
+  先 UDP4 6 秒 ×2，再 UDP4+UDP6 9 秒 ×2，一共 30 秒。上层拨号的超时要比这个长（Gerdr 用 40 秒）。
+- QUIC（quic-go）跑在 ICE 的连接上，ALPN `gerdr-connect/1`。它的 TLS 用临时自签证书、**不校验**：
+  ICE 凭据经过了控制面，这一层本来就信不过。每条 QUIC 流交给应用当原始字节流，应用在里面跑自己钉住的 TLS。
+
+## 6. 配对码：PAKE 经邮箱跑
+
+用户的要求是连接器不能读到明文配对码。给 6 位数字做哈希不够：10⁶ 种可能，离线几毫秒就穷举完。所以把配对码
+当作 **CPace**（`filippo.io/cpace`，ristretto255）的口令：
+
+1. 主机显示 6 位码，5 分钟有效，最多 5 次交换。
+2. 另一台把码输进去，跟主机经邮箱跑 CPace（上下文带上双方设备 id）。
+3. 主机用协商出的密钥（HKDF → AES-GCM）封一个盒子，里面是应用自己的凭据（Gerdr 放的是 peer 邀请）。
+4. 码不对的话对方打不开盒子。
+
+中间人每次交换只能在线猜一次，5 次 / 10⁶，没有能拿去离线猜的东西。这一步在 Gerdr 里实现（`internal/remote/connect.go`），
+这里只提供邮箱（`Client.Request` / `Handle`）。
+
+## 7. 部署
+
+在原来 dialhome 的基础上加环境变量（不给 `DIALHOME_GOOGLE_CLIENT_ID` 就不开 Connect）：
+
+| 变量 | 意思 |
+|---|---|
+| `DIALHOME_GOOGLE_CLIENT_ID` / `DIALHOME_GOOGLE_CLIENT_SECRET` | Google OAuth 客户端（Web 应用），重定向地址填 `https://<DIALHOME_DOMAIN>/connect/callback` |
+| `DIALHOME_TURN_LISTEN` | STUN / TURN 的口（UDP + TCP），默认 `:3478` |
+| `DIALHOME_TURN_PUBLIC_IP` | VPS 的公网 IP；不给就只有 STUN |
+| `DIALHOME_TURN_PORTS` | 中转用的 UDP 端口段，默认 `49152-65535` |
+| `DIALHOME_TURN_SECRET` | TURN 凭据的密钥；不给就生成到数据目录的 `turn.secret` |
+| `DIALHOME_ICE_URLS` | 发给设备的 STUN / TURN 地址（逗号分隔），默认按域名和上面的口拼 |
+
+防火墙放行：TCP 443（控制面）、UDP + TCP 3478、UDP 中转端口段。Docker 里跑要 `--network host`
+（几万个 UDP 端口映射不过来）。
+
+## 8. 还没做的
+
+- 手机（gomobile 把 `connect` 编进 App）、浏览器（浏览器照旧走 SNI 透传那条路，不打洞）。
+- 没有浏览器的机器的登录（OAuth device flow）。
+- 还没在真 Google、跨两层真 NAT 上跑过：等控制面部署好。
+- 不会自动从 TURN 换回直连：会话起在 TURN 上就一直在 TURN 上，直到重建。

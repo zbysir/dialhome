@@ -50,6 +50,12 @@ docker exec dialhome dialhome admin init
 | `DIALHOME_ACME_EMAIL` | 自己签证书时的邮箱（可空） |
 | `DIALHOME_CONTROL_LISTEN` | 前面已经有 Traefik / nginx 占着 443 时：控制面单独听一个明文口，由前面那层终止 TLS 再转进来 |
 | `DIALHOME_PROXY_PROTOCOL` | `=1`：SNI 那个口上的连接必须带 PROXY 头（前面那层透传时加），不然按 IP 的限速全算到反代头上 |
+| `DIALHOME_GOOGLE_CLIENT_ID` / `DIALHOME_GOOGLE_CLIENT_SECRET` | 打开 Gerdr Connect（Google 登录、同一账号的电脑打洞直连，见 [docs/CONNECT.md](docs/CONNECT.md)）。重定向地址填 `https://<DIALHOME_DOMAIN>/connect/callback` |
+| `DIALHOME_TURN_LISTEN` | Connect 的 STUN / TURN 口（UDP + TCP），默认 `:3478` |
+| `DIALHOME_TURN_PUBLIC_IP` | VPS 的公网 IP，TURN 中转用；不给就只开 STUN |
+| `DIALHOME_TURN_PORTS` | 中转用的 UDP 端口段，默认 `49152-65535`（防火墙要放行） |
+| `DIALHOME_TURN_SECRET` | TURN 凭据的密钥；不给就生成到数据目录的 `turn.secret` |
+| `DIALHOME_ICE_URLS` | 发给设备的 STUN / TURN 地址（逗号分隔），默认按域名和上面的口拼 |
 
 改名之前的 `HERDR_RELAY_*` 照样认（两个都给时新的优先），老的 `~/.herdr-relay` 目录在、新的不在时沿用老的。
 
