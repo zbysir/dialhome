@@ -63,7 +63,7 @@ type Server struct {
 	// ICE：发给设备的 STUN / TURN 地址（turn: 地址会带上用 TURNSecret 签的、每台设备各自的凭据）。
 	ICEURLs    []string
 	TURNSecret []byte
-	// BaseURL 覆盖 https://<Domain>（测试用）。
+	// BaseURL 覆盖 https://<Domain>：Connect 用单独的域名时（DIALHOME_CONNECT_DOMAIN），或者测试。
 	BaseURL string
 	HTTP    *http.Client
 

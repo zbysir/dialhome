@@ -102,10 +102,21 @@
 | `DIALHOME_TURN_PUBLIC_IP` | VPS 的公网 IP；不给就只有 STUN |
 | `DIALHOME_TURN_PORTS` | 中转用的 UDP 端口段，默认 `49152-65535` |
 | `DIALHOME_TURN_SECRET` | TURN 凭据的密钥；不给就生成到数据目录的 `turn.secret` |
-| `DIALHOME_ICE_URLS` | 发给设备的 STUN / TURN 地址（逗号分隔），默认按域名和上面的口拼 |
+| `DIALHOME_ICE_URLS` | 发给设备的 STUN / TURN 地址（逗号分隔），默认按 Connect 域名和上面的口拼 |
+| `DIALHOME_CONNECT_DOMAIN` | 设备连的 Connect 域名（比如 `connect.gerdr.dev`），默认就是 `DIALHOME_DOMAIN`。谷歌回调地址和 STUN / TURN 地址都用它；`/connect/` 不看 Host，前面那层把这个名字转进来就行 |
 
-防火墙放行：TCP 443（控制面）、UDP + TCP 3478、UDP 中转端口段。Docker 里跑要 `--network host`
-（几万个 UDP 端口映射不过来）。
+防火墙放行：TCP 443（控制面）、UDP + TCP 3478、UDP 中转端口段。
+
+**TURN 一定要看到设备的真实地址**（STUN 回的就是它）：docker swarm 的 ingress 端口映射会把来源地址换掉，
+几万个 UDP 端口也映射不过来，所以 TURN 要跑在 host 网络上。控制面又要挂在 Traefik 的 overlay 网络上，两个放不进一个容器，
+于是分成两个服务，用同一个镜像：
+
+- 控制面（原来的中继服务）：加 `DIALHOME_GOOGLE_*`、`DIALHOME_CONNECT_DOMAIN`、`DIALHOME_TURN_PUBLIC_IP`、
+  `DIALHOME_TURN_SECRET`，`DIALHOME_TURN_LISTEN=off`（这个进程不起 TURN）。Traefik 把 `Host(connect.gerdr.dev) && PathPrefix(/connect/)`
+  转到它的控制面口。
+- TURN：`dialhome turn`，host 网络，同一个 `DIALHOME_TURN_SECRET`、`DIALHOME_TURN_PUBLIC_IP`、`DIALHOME_CONNECT_DOMAIN`（当 realm）。
+
+单机直接跑（不在 swarm 里）的话一个进程就够，不用拆。
 
 ## 8. 还没做的
 

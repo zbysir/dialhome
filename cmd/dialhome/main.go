@@ -25,7 +25,11 @@
 //	DIALHOME_TURN_PUBLIC_IP   这台 VPS 的公网 IP（TURN 给设备的中转地址）；不给就只开 STUN、打不通的就连不上
 //	DIALHOME_TURN_PORTS       中转用的 UDP 端口段，默认 49152-65535（防火墙要放行）
 //	DIALHOME_TURN_SECRET      TURN 凭据的密钥；不给就在数据目录里生成一个（turn.secret）
-//	DIALHOME_ICE_URLS         发给设备的 STUN / TURN 地址（逗号分隔），默认按 DIALHOME_DOMAIN 和上面的口拼
+//	DIALHOME_ICE_URLS         发给设备的 STUN / TURN 地址（逗号分隔），默认按 Connect 的域名和上面的口拼
+//	DIALHOME_CONNECT_DOMAIN   设备连的 Connect 域名（比如 connect.gerdr.dev），默认就是 DIALHOME_DOMAIN。
+//	                          只决定谷歌回调地址和发给设备的 STUN / TURN 地址；/connect/ 不看 Host，前面那层把这个名字转进来就行
+//	DIALHOME_TURN_LISTEN=off  这个进程不起 TURN，改由 `dialhome turn` 单独跑（docker swarm 里要这样：
+//	                          TURN 得看到设备的真实地址，只能用 host 网络，控制面又得在 Traefik 的 overlay 网络上）
 package main
 
 import (
@@ -64,10 +68,19 @@ type config struct {
 	GoogleID, GoogleSecret        string
 	TURNListen, TURNIP, TURNPorts string
 	TURNSecret, ICEURLs           string
+	ConnectDomain                 string
+}
+
+// connectDomain 是设备看到的 Connect 域名。
+func (c config) connectDomain() string {
+	if c.ConnectDomain != "" {
+		return c.ConnectDomain
+	}
+	return c.Domain
 }
 
 var keys = []string{"domain", "listen", "dir", "tls_cert", "tls_key", "acme_email", "control_listen", "proxy_protocol",
-	"google_client_id", "google_client_secret", "turn_listen", "turn_public_ip", "turn_ports", "turn_secret", "ice_urls"}
+	"google_client_id", "google_client_secret", "turn_listen", "turn_public_ip", "turn_ports", "turn_secret", "ice_urls", "connect_domain"}
 
 func load() config {
 	v := viper.New()
@@ -97,6 +110,8 @@ func load() config {
 		TURNPorts:    v.GetString("turn_ports"),
 		TURNSecret:   v.GetString("turn_secret"),
 		ICEURLs:      v.GetString("ice_urls"),
+
+		ConnectDomain: strings.ToLower(strings.TrimSpace(v.GetString("connect_domain"))),
 	}
 }
 
@@ -126,7 +141,7 @@ func main() {
 		Version:       version.Version,
 		RunE:          func(*cobra.Command, []string) error { return serve() },
 	}
-	root.AddCommand(inviteCmd(), hostsCmd(), removeCmd(), adminCmd())
+	root.AddCommand(inviteCmd(), hostsCmd(), removeCmd(), adminCmd(), turnCmd())
 	if err := root.Execute(); err != nil {
 		fmt.Fprintf(os.Stderr, "  ✗ %v\n", err)
 		os.Exit(1)
@@ -220,21 +235,14 @@ func serve() error {
 	return r.Serve(ln)
 }
 
-// startConnect sets up Gerdr Connect's control plane and its STUN / TURN server.
+// startConnect 起 Gerdr Connect 的控制面，DIALHOME_TURN_LISTEN 不是 off 时顺带起 STUN / TURN。
 func startConnect(c config) (*connect.Server, error) {
 	if c.GoogleSecret == "" {
 		return nil, errors.New("DIALHOME_GOOGLE_CLIENT_ID 给了，DIALHOME_GOOGLE_CLIENT_SECRET 也要给")
 	}
-	secret := []byte(c.TURNSecret)
-	if len(secret) == 0 {
-		var err error
-		if secret, err = turnSecret(c.Dir); err != nil {
-			return nil, err
-		}
-	}
-	_, port, err := net.SplitHostPort(c.TURNListen)
+	secret, err := c.turnSecret()
 	if err != nil {
-		return nil, fmt.Errorf("DIALHOME_TURN_LISTEN: %w", err)
+		return nil, err
 	}
 	var urls []string
 	if c.ICEURLs != "" {
@@ -244,39 +252,88 @@ func startConnect(c config) (*connect.Server, error) {
 			}
 		}
 	} else {
-		hp := net.JoinHostPort(c.Domain, port)
+		port := "3478"
+		if c.TURNListen != "off" {
+			_, p, err := net.SplitHostPort(c.TURNListen)
+			if err != nil {
+				return nil, fmt.Errorf("DIALHOME_TURN_LISTEN: %w", err)
+			}
+			port = p
+		}
+		hp := net.JoinHostPort(c.connectDomain(), port)
 		urls = []string{"stun:" + hp}
 		if c.TURNIP != "" {
 			urls = append(urls, "turn:"+hp+"?transport=udp", "turn:"+hp+"?transport=tcp")
 		}
 	}
-	if c.TURNIP != "" {
-		ip := net.ParseIP(c.TURNIP)
-		if ip == nil {
-			return nil, fmt.Errorf("DIALHOME_TURN_PUBLIC_IP 不是 IP：%q", c.TURNIP)
+	if c.TURNListen != "off" {
+		if err := startTURN(c, secret); err != nil {
+			return nil, err
 		}
-		var lo, hi uint16
-		if c.TURNPorts != "" {
-			if _, err := fmt.Sscanf(c.TURNPorts, "%d-%d", &lo, &hi); err != nil || lo == 0 || hi < lo {
-				return nil, fmt.Errorf("DIALHOME_TURN_PORTS 要写成 49152-65535：%q", c.TURNPorts)
-			}
-		}
-		if _, err := connect.StartTURN(connect.TURNConfig{Listen: c.TURNListen, PublicIP: ip, Secret: secret,
-			Realm: c.Domain, MinPort: lo, MaxPort: hi}); err != nil {
-			return nil, fmt.Errorf("TURN 起不来（%s）: %w", c.TURNListen, err)
-		}
-		log.Printf("Connect：TURN 在 %s，中转地址 %s", c.TURNListen, ip)
-	} else {
+	}
+	base := "https://" + c.connectDomain()
+	log.Printf("Connect：谷歌登录已开，回调 %s%s，发给设备的 ICE 地址 %v", base, connect.CallbackPath, urls)
+	return &connect.Server{Domain: c.Domain, BaseURL: base, Store: &connect.Store{Dir: c.Dir}, ICEURLs: urls,
+		TURNSecret: secret, Google: connect.Google{ClientID: c.GoogleID, ClientSecret: c.GoogleSecret}}, nil
+}
+
+func (c config) turnSecret() ([]byte, error) {
+	if c.TURNSecret != "" {
+		return []byte(c.TURNSecret), nil
+	}
+	return turnSecret(c.Dir)
+}
+
+func startTURN(c config, secret []byte) error {
+	realm := c.connectDomain()
+	if c.TURNIP == "" {
 		// 没有公网 IP 就不能中转：PublicIP 留空 = 只答 STUN，拒绝所有分配
-		if _, err := connect.StartTURN(connect.TURNConfig{Listen: c.TURNListen, Secret: secret,
-			Realm: c.Domain}); err != nil {
-			return nil, fmt.Errorf("STUN 起不来（%s）: %w", c.TURNListen, err)
+		if _, err := connect.StartTURN(connect.TURNConfig{Listen: c.TURNListen, Secret: secret, Realm: realm}); err != nil {
+			return fmt.Errorf("STUN 起不来（%s）: %w", c.TURNListen, err)
 		}
 		log.Printf("Connect：没给 DIALHOME_TURN_PUBLIC_IP，只开 STUN（%s）；两边都打不通洞的设备连不上", c.TURNListen)
+		return nil
 	}
-	log.Printf("Connect：谷歌登录已开，回调 https://%s%s", c.Domain, connect.CallbackPath)
-	return &connect.Server{Domain: c.Domain, Store: &connect.Store{Dir: c.Dir}, ICEURLs: urls, TURNSecret: secret,
-		Google: connect.Google{ClientID: c.GoogleID, ClientSecret: c.GoogleSecret}}, nil
+	ip := net.ParseIP(c.TURNIP)
+	if ip == nil {
+		return fmt.Errorf("DIALHOME_TURN_PUBLIC_IP 不是 IP：%q", c.TURNIP)
+	}
+	var lo, hi uint16
+	if c.TURNPorts != "" {
+		if _, err := fmt.Sscanf(c.TURNPorts, "%d-%d", &lo, &hi); err != nil || lo == 0 || hi < lo {
+			return fmt.Errorf("DIALHOME_TURN_PORTS 要写成 49152-65535：%q", c.TURNPorts)
+		}
+	}
+	if _, err := connect.StartTURN(connect.TURNConfig{Listen: c.TURNListen, PublicIP: ip, Secret: secret,
+		Realm: realm, MinPort: lo, MaxPort: hi}); err != nil {
+		return fmt.Errorf("TURN 起不来（%s）: %w", c.TURNListen, err)
+	}
+	log.Printf("Connect：TURN 在 %s，中转地址 %s", c.TURNListen, ip)
+	return nil
+}
+
+// turnCmd 只跑 STUN / TURN：和控制面分成两个进程时用（见 DIALHOME_TURN_LISTEN=off）。
+// 两边要用同一个 DIALHOME_TURN_SECRET（或同一个数据目录里的 turn.secret），控制面发的凭据这边才认。
+func turnCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "turn",
+		Short: "只跑 Gerdr Connect 的 STUN / TURN（和控制面分开部署时用）",
+		Args:  cobra.NoArgs,
+		RunE: func(*cobra.Command, []string) error {
+			c := load()
+			if c.TURNListen == "off" {
+				return errors.New("DIALHOME_TURN_LISTEN=off 是给控制面用的；这里要给一个监听地址，比如 :3478")
+			}
+			secret, err := c.turnSecret()
+			if err != nil {
+				return err
+			}
+			if err := startTURN(c, secret); err != nil {
+				return err
+			}
+			select {}
+		},
+	}
 }
 
 func turnSecret(dir string) ([]byte, error) {

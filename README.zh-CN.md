@@ -56,6 +56,7 @@ docker exec dialhome dialhome admin init
 | `DIALHOME_TURN_PORTS` | 中转用的 UDP 端口段，默认 `49152-65535`（防火墙要放行） |
 | `DIALHOME_TURN_SECRET` | TURN 凭据的密钥；不给就生成到数据目录的 `turn.secret` |
 | `DIALHOME_ICE_URLS` | 发给设备的 STUN / TURN 地址（逗号分隔），默认按域名和上面的口拼 |
+| `DIALHOME_CONNECT_DOMAIN` | 设备连的 Connect 域名（比如 `connect.gerdr.dev`），默认就是 `DIALHOME_DOMAIN`；`DIALHOME_TURN_LISTEN=off` 时 TURN 交给单独的 `dialhome turn`（host 网络，见 docs/CONNECT.md §7） |
 
 改名之前的 `HERDR_RELAY_*` 照样认（两个都给时新的优先），老的 `~/.herdr-relay` 目录在、新的不在时沿用老的。
 
