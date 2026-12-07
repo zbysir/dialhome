@@ -120,10 +120,12 @@
 
 `DIALHOME_ICE_URLS` 最好写 IP 不写域名（`stun:<IP>:3478,turn:<IP>:3478?transport=udp,…`）：开着 Clash 之类 fake-ip
 代理的电脑会把域名解析成 198.18.x，STUN 的 UDP 被代理截走，打洞和 TURN 都起不来（2026-12-07 在一台开着 Clash TUN 的 Mac 上实测）。
+再加上公共 STUN（`stun:stun.cloudflare.com:3478,stun:stun.l.google.com:19302`）：有的网络到 VPS 的 UDP 不通
+（家里那台 Mac 实测：Cloudflare / Google 的 STUN 都回，VPS 的 3478 不回，TURN 只能走 TCP），只有自己这台 STUN 的话
+它拿不到外网地址，两边明明都是能打洞的 NAT 也只能走中继。加上之后同一对机器直接打通。
 
 ## 8. 还没做的
 
 - 手机（gomobile 把 `connect` 编进 App）、浏览器（浏览器照旧走 SNI 透传那条路，不打洞）。
 - 没有浏览器的机器的登录（OAuth device flow）。
-- 还没在真 Google、跨两层真 NAT 上跑过：等控制面部署好。
 - 不会自动从 TURN 换回直连：会话起在 TURN 上就一直在 TURN 上，直到重建。
