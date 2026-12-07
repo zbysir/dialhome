@@ -202,6 +202,13 @@ func (c *Client) Dial(ctx context.Context, device string) (net.Conn, error) {
 	return &streamConn{Stream: st, qc: s.qc}, nil
 }
 
+// Reach 建好到某台设备的会话（已经有就直接返回），不开流。手机 App 先用它确认这条路通了，
+// 再把本机代理的连接交过来：代理那头连上本机端口总是成功的，判断不了对方在不在。
+func (c *Client) Reach(ctx context.Context, device string) error {
+	_, err := c.sessionTo(ctx, device)
+	return err
+}
+
 // Path 说明到某台设备的会话现在怎么走："direct"、"relay"（经 TURN），没有会话时是 ""。
 func (c *Client) Path(device string) string {
 	c.mu.Lock()
