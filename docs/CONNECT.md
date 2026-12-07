@@ -118,6 +118,9 @@
 
 单机直接跑（不在 swarm 里）的话一个进程就够，不用拆。
 
+`DIALHOME_ICE_URLS` 最好写 IP 不写域名（`stun:<IP>:3478,turn:<IP>:3478?transport=udp,…`）：开着 Clash 之类 fake-ip
+代理的电脑会把域名解析成 198.18.x，STUN 的 UDP 被代理截走，打洞和 TURN 都起不来（2026-12-07 在一台开着 Clash TUN 的 Mac 上实测）。
+
 ## 8. 还没做的
 
 - 手机（gomobile 把 `connect` 编进 App）、浏览器（浏览器照旧走 SNI 透传那条路，不打洞）。

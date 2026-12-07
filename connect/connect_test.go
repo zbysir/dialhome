@@ -360,3 +360,47 @@ func TestThroughTURN(t *testing.T) {
 		t.Fatal("no TURN allocation")
 	}
 }
+
+// 同一个浏览器里同时发起两次登录（两台设备一起登）：两次都要能回到各自的 loopback。
+func TestTwoLoginsInOneBrowser(t *testing.T) {
+	g := newFakeGoogle(t)
+	srv := newServer(t, g)
+	jar, _ := cookiejar.New(nil)
+	var google []string
+	var codes []string
+	hc := &http.Client{Jar: jar, CheckRedirect: func(r *http.Request, _ []*http.Request) error {
+		if r.URL.Path == "/auth" && len(google) < 2 && r.URL.Query().Get("stop") == "" {
+			google = append(google, r.URL.String())
+			return http.ErrUseLastResponse
+		}
+		if r.URL.Path == "/callback" && r.URL.Host != "" && !strings.Contains(r.URL.Path, "/connect/") {
+			codes = append(codes, r.URL.Query().Get("code"))
+			return http.ErrUseLastResponse
+		}
+		return nil
+	}}
+	for _, port := range []string{"40001", "40002"} {
+		resp, err := hc.Get(srv.URL + LoginPath + "?port=" + port + "&state=x&challenge=" + randToken(32)[:43])
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+	}
+	if len(google) != 2 {
+		t.Fatalf("expected two trips to Google, got %d", len(google))
+	}
+	// 先发起的那次后回来
+	for _, u := range []string{google[0], google[1]} {
+		resp, err := hc.Get(u)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode >= 400 {
+			t.Fatalf("callback failed: %d", resp.StatusCode)
+		}
+	}
+	if len(codes) != 2 || codes[0] == "" || codes[1] == "" {
+		t.Fatalf("both logins should reach their loopback: %v", codes)
+	}
+}

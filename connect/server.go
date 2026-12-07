@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/sha1"
 	"crypto/sha256"
+	"encoding/hex"
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
@@ -166,8 +167,9 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	}
 	s.logins[st] = &pendingLogin{port: port, challenge: challenge, state: state, nonce: nonce, created: time.Now()}
 	s.mu.Unlock()
-	// cookie 把回调和发起登录的那个浏览器绑在一起。
-	http.SetCookie(w, &http.Cookie{Name: "connect_login", Value: st, Path: "/connect/", MaxAge: int(loginTTL.Seconds()),
+	// cookie 把回调和发起登录的那个浏览器绑在一起。名字按 state 区分：同一个浏览器里同时发起两次登录
+	// （两台设备、或者点了两次）时，固定名字的 cookie 会被后一次覆盖，先发起的那次回来就对不上（2026-12-07 实测）。
+	http.SetCookie(w, &http.Cookie{Name: loginCookie(st), Value: st, Path: "/connect/", MaxAge: int(loginTTL.Seconds()),
 		HttpOnly: true, Secure: strings.HasPrefix(s.base(), "https://"), SameSite: http.SameSiteLaxMode})
 	v := url.Values{
 		"client_id":     {s.Google.ClientID},
@@ -181,10 +183,16 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, s.Google.authURL()+"?"+v.Encode(), http.StatusFound)
 }
 
+// loginCookie 是一次登录的 cookie 名。
+func loginCookie(state string) string {
+	h := sha256.Sum256([]byte(state))
+	return "connect_login_" + hex.EncodeToString(h[:8])
+}
+
 func (s *Server) callback(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	st := q.Get("state")
-	ck, _ := r.Cookie("connect_login")
+	ck, _ := r.Cookie(loginCookie(st))
 	s.mu.Lock()
 	p := s.logins[st]
 	delete(s.logins, st)
