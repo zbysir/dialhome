@@ -21,6 +21,7 @@ type Account struct {
 	Sub     string `json:"sub"`
 	Email   string `json:"email"`
 	Created int64  `json:"created"`
+	Banned  bool   `json:"banned,omitempty"`
 }
 
 // Device 是一台注册过的设备：公钥是唯一的凭据，私钥在设备上。
@@ -45,17 +46,24 @@ type storeFile struct {
 type Store struct {
 	Dir string
 
-	mu sync.Mutex
-	f  *storeFile
+	mu    sync.Mutex
+	f     *storeFile
+	mtime time.Time
 }
 
 func (s *Store) path() string { return filepath.Join(s.Dir, "connect.json") }
 
 func (s *Store) load() error {
 	if s.f != nil {
-		return nil
+		// CLI（如 dialhome connect ban）可能在另一个进程里改了文件：mtime 变了就重读。
+		if st, err := os.Stat(s.path()); err == nil && !st.ModTime().Equal(s.mtime) {
+			s.f = nil
+		} else {
+			return nil
+		}
 	}
 	f := &storeFile{V: 1, Accounts: map[string]*Account{}, Devices: map[string]*Device{}}
+	st, statErr := os.Stat(s.path())
 	b, err := os.ReadFile(s.path())
 	if err == nil {
 		if err := json.Unmarshal(b, f); err != nil {
@@ -66,6 +74,9 @@ func (s *Store) load() error {
 		}
 		if f.Devices == nil {
 			f.Devices = map[string]*Device{}
+		}
+		if statErr == nil {
+			s.mtime = st.ModTime()
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
@@ -86,7 +97,13 @@ func (s *Store) save() error {
 	if err := os.WriteFile(tmp, b, 0o600); err != nil {
 		return err
 	}
-	return os.Rename(tmp, s.path())
+	if err := os.Rename(tmp, s.path()); err != nil {
+		return err
+	}
+	if st, err := os.Stat(s.path()); err == nil {
+		s.mtime = st.ModTime()
+	}
+	return nil
 }
 
 // UpsertAccount 记下登录过的 Google 账号（每次都刷新 email）。
@@ -116,6 +133,37 @@ func (s *Store) Account(sub string) (Account, bool) {
 		return Account{}, false
 	}
 	return *a, true
+}
+
+// Accounts 返回所有登录过的账号。
+func (s *Store) Accounts() []Account {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.load() != nil {
+		return nil
+	}
+	out := make([]Account, 0, len(s.f.Accounts))
+	for _, a := range s.f.Accounts {
+		out = append(out, *a)
+	}
+	return out
+}
+
+// SetBanned 按邮箱（不区分大小写）或 sub 封禁 / 解封一个账号。
+func (s *Store) SetBanned(emailOrSub string, banned bool) (Account, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.load(); err != nil {
+		return Account{}, false, err
+	}
+	q := strings.ToLower(strings.TrimSpace(emailOrSub))
+	for _, a := range s.f.Accounts {
+		if a.Sub == emailOrSub || strings.ToLower(a.Email) == q {
+			a.Banned = banned
+			return *a, true, s.save()
+		}
+	}
+	return Account{}, false, nil
 }
 
 // Register 给账号加一台设备；给的 id 属于同一账号时就更新那台

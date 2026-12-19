@@ -404,3 +404,171 @@ func TestTwoLoginsInOneBrowser(t *testing.T) {
 		t.Fatalf("both logins should reach their loopback: %v", codes)
 	}
 }
+
+func TestAllocTrackerAndKey(t *testing.T) {
+	if got := allocKey("1700000:sub1:dev1"); got != "sub1" {
+		t.Fatalf("allocKey(new) = %q, want sub1", got)
+	}
+	if got := allocKey("1700000:dev1"); got != "dev1" {
+		t.Fatalf("allocKey(old) = %q, want dev1", got)
+	}
+	tr := newAllocTracker(2, 3)
+	a1 := &net.UDPAddr{IP: net.IPv4(1, 2, 3, 4), Port: 1001}
+	a2 := &net.UDPAddr{IP: net.IPv4(1, 2, 3, 4), Port: 1002}
+	a3 := &net.UDPAddr{IP: net.IPv4(1, 2, 3, 4), Port: 1003}
+	b1 := &net.UDPAddr{IP: net.IPv4(5, 6, 7, 8), Port: 2001}
+	b2 := &net.UDPAddr{IP: net.IPv4(5, 6, 7, 8), Port: 2002}
+	dst := &net.UDPAddr{IP: net.IPv4(9, 9, 9, 9), Port: 3478}
+
+	if !tr.allow("100:acctA:dev1", "r", a1) {
+		t.Fatal("1st for acctA should be allowed")
+	}
+	tr.onCreate(a1, dst, "udp", "100:acctA:dev1", "r", dst, 0)
+	if !tr.allow("100:acctA:dev2", "r", a2) {
+		t.Fatal("2nd for acctA (another device) should be allowed")
+	}
+	tr.onCreate(a2, dst, "udp", "100:acctA:dev2", "r", dst, 0)
+	if tr.allow("100:acctA:dev3", "r", a3) {
+		t.Fatal("3rd for acctA should hit per-account limit")
+	}
+	if !tr.allow("100:acctB:dev1", "r", b1) {
+		t.Fatal("1st for acctB should be allowed")
+	}
+	tr.onCreate(b1, dst, "udp", "100:acctB:dev1", "r", dst, 0)
+	if tr.allow("100:acctB:dev2", "r", b2) {
+		t.Fatal("4th total should hit global limit")
+	}
+	// 删除一条后释放配额，重复删除不扣成负数
+	tr.onDelete(a1, dst, "udp", "100:acctA:dev1", "r")
+	tr.onDelete(a1, dst, "udp", "100:acctA:dev1", "r")
+	if !tr.allow("100:acctA:dev3", "r", a3) {
+		t.Fatal("acctA should have slot again after delete")
+	}
+}
+
+func TestLimitedPacketConnQuota(t *testing.T) {
+	c1, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c1.Close()
+	c2, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c2.Close()
+
+	// 上限 100 字节，不限速
+	lc := newLimitedPacketConn(c1, -1, 100)
+	if _, err := lc.WriteTo(make([]byte, 60), c2.LocalAddr()); err != nil {
+		t.Fatalf("first write should succeed: %v", err)
+	}
+	if _, err := lc.WriteTo(make([]byte, 60), c2.LocalAddr()); !errors.Is(err, errTURNQuotaExceeded) {
+		t.Fatalf("second write should exceed quota, got: %v", err)
+	}
+}
+
+func TestLoginRateLimit(t *testing.T) {
+	g := newFakeGoogle(t)
+	s := &Server{
+		Store:           &Store{Dir: serverDir(t)},
+		LoginRatePerMin: 2,
+		Google:          Google{ClientID: "cid", ClientSecret: "secret", AuthURL: g.srv.URL + "/auth", TokenURL: g.srv.URL + "/token"},
+	}
+	h := httptest.NewServer(s.Handler())
+	s.BaseURL = h.URL
+	defer h.Close()
+
+	hc := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	hit := func(ip string) int {
+		req, _ := http.NewRequest(http.MethodGet, h.URL+LoginPath+"?port=40001&state=x&challenge="+randToken(32)[:43], nil)
+		req.Header.Set("X-Forwarded-For", ip)
+		resp, err := hc.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	if got := hit("203.0.113.1"); got != http.StatusFound {
+		t.Fatalf("1st = %d, want 302", got)
+	}
+	if got := hit("203.0.113.1"); got != http.StatusFound {
+		t.Fatalf("2nd = %d, want 302", got)
+	}
+	if got := hit("203.0.113.1"); got != http.StatusTooManyRequests {
+		t.Fatalf("3rd = %d, want 429", got)
+	}
+	if got := hit("203.0.113.2"); got != http.StatusFound {
+		t.Fatalf("other IP = %d, want 302", got)
+	}
+}
+
+func TestAccountAllowDenyAndBan(t *testing.T) {
+	g := newFakeGoogle(t)
+	dir := serverDir(t)
+	s := &Server{
+		Store:       &Store{Dir: dir},
+		AllowEmails: []string{"alice@example.com", "bad@example.com"},
+		DenyEmails:  []string{"bad@example.com"},
+		Google:      Google{ClientID: "cid", ClientSecret: "secret", AuthURL: g.srv.URL + "/auth", TokenURL: g.srv.URL + "/token"},
+	}
+	h := httptest.NewServer(s.Handler())
+	s.BaseURL = h.URL
+	defer h.Close()
+
+	tryLogin := func(sub string) (string, error) {
+		g.mu.Lock()
+		g.sub = sub
+		g.mu.Unlock()
+		d := t.TempDir()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, err := Login(ctx, LoginConfig{Server: h.URL, Dir: d, Name: "dev", Kind: KindHost}, func(u string) error {
+			jar, _ := cookiejar.New(nil)
+			hc := &http.Client{Jar: jar}
+			resp, err := hc.Get(u)
+			if err != nil {
+				return err
+			}
+			resp.Body.Close()
+			if resp.StatusCode >= 400 {
+				return fmt.Errorf("status %d", resp.StatusCode)
+			}
+			return nil
+		})
+		return d, err
+	}
+
+	if _, err := tryLogin("other"); err == nil {
+		t.Fatal("non-allowlisted email should be rejected")
+	}
+	if _, err := tryLogin("bad"); err == nil {
+		t.Fatal("denylisted email should be rejected")
+	}
+	devDir, err := tryLogin("alice")
+	if err != nil {
+		t.Fatalf("allowlisted email should succeed: %v", err)
+	}
+
+	// 模拟另一个进程（dialhome connect ban）直接改盘封禁账号
+	cliStore := &Store{Dir: dir}
+	if _, ok, err := cliStore.SetBanned("alice@example.com", true); err != nil || !ok {
+		t.Fatalf("SetBanned failed: ok=%v err=%v", ok, err)
+	}
+	// 被封后再次登录应被拒
+	if _, err := tryLogin("alice"); err == nil {
+		t.Fatal("banned account should be rejected on login")
+	}
+	// 已注册设备连 WS 也应被拒（不上线）
+	c, err := Start(Config{Dir: devDir, Serve: false, Logf: t.Logf})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	if err := c.Ready(ctx); err == nil {
+		t.Fatal("banned account should not become ready on ws")
+	}
+}

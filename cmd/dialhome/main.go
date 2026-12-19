@@ -30,6 +30,12 @@
 //	                          只决定谷歌回调地址和发给设备的 STUN / TURN 地址；/connect/ 不看 Host，前面那层把这个名字转进来就行
 //	DIALHOME_TURN_LISTEN=off  这个进程不起 TURN，改由 `dialhome turn` 单独跑（docker swarm 里要这样：
 //	                          TURN 得看到设备的真实地址，只能用 host 网络，控制面又得在 Traefik 的 overlay 网络上）
+//	DIALHOME_TURN_MAX_ALLOC_PER_ACCOUNT   单个账号同时最多占几个 TURN allocation，默认 8（< 0 不限）
+//	DIALHOME_TURN_MAX_ALLOC               全局同时最多几个 TURN allocation，默认 500（< 0 不限）
+//	DIALHOME_TURN_RATE_MB                 单条 TURN allocation 的速率上限（MB/s），默认 5（< 0 不限）
+//	DIALHOME_TURN_MAX_MB                  单条 TURN allocation 的累计流量上限（MB），默认 500（< 0 不限）
+//	DIALHOME_CONNECT_ALLOW                可选：允许登录的邮箱或 @domain（逗号分隔）；空 = 开放
+//	DIALHOME_CONNECT_DENY                 可选：禁止登录的邮箱或 @domain（逗号分隔）
 package main
 
 import (
@@ -69,6 +75,11 @@ type config struct {
 	TURNListen, TURNIP, TURNPorts string
 	TURNSecret, ICEURLs           string
 	ConnectDomain                 string
+	TURNMaxAllocPerAcct           int
+	TURNMaxAllocTotal             int
+	TURNRateMB                    int64
+	TURNMaxMB                     int64
+	ConnectAllow, ConnectDeny     string
 }
 
 // connectDomain 是设备看到的 Connect 域名。
@@ -80,7 +91,8 @@ func (c config) connectDomain() string {
 }
 
 var keys = []string{"domain", "listen", "dir", "tls_cert", "tls_key", "acme_email", "control_listen", "proxy_protocol",
-	"google_client_id", "google_client_secret", "turn_listen", "turn_public_ip", "turn_ports", "turn_secret", "ice_urls", "connect_domain"}
+	"google_client_id", "google_client_secret", "turn_listen", "turn_public_ip", "turn_ports", "turn_secret", "ice_urls", "connect_domain",
+	"turn_max_alloc_per_account", "turn_max_alloc", "turn_rate_mb", "turn_max_mb", "connect_allow", "connect_deny"}
 
 func load() config {
 	v := viper.New()
@@ -111,7 +123,13 @@ func load() config {
 		TURNSecret:   v.GetString("turn_secret"),
 		ICEURLs:      v.GetString("ice_urls"),
 
-		ConnectDomain: strings.ToLower(strings.TrimSpace(v.GetString("connect_domain"))),
+		ConnectDomain:       strings.ToLower(strings.TrimSpace(v.GetString("connect_domain"))),
+		TURNMaxAllocPerAcct: v.GetInt("turn_max_alloc_per_account"),
+		TURNMaxAllocTotal:   v.GetInt("turn_max_alloc"),
+		TURNRateMB:          v.GetInt64("turn_rate_mb"),
+		TURNMaxMB:           v.GetInt64("turn_max_mb"),
+		ConnectAllow:        v.GetString("connect_allow"),
+		ConnectDeny:         v.GetString("connect_deny"),
 	}
 }
 
@@ -141,7 +159,7 @@ func main() {
 		Version:       version.Version,
 		RunE:          func(*cobra.Command, []string) error { return serve() },
 	}
-	root.AddCommand(inviteCmd(), hostsCmd(), removeCmd(), adminCmd(), turnCmd())
+	root.AddCommand(inviteCmd(), hostsCmd(), removeCmd(), adminCmd(), turnCmd(), connectCmd())
 	if err := root.Execute(); err != nil {
 		fmt.Fprintf(os.Stderr, "  ✗ %v\n", err)
 		os.Exit(1)
@@ -274,7 +292,8 @@ func startConnect(c config) (*connect.Server, error) {
 	base := "https://" + c.connectDomain()
 	log.Printf("Connect：谷歌登录已开，回调 %s%s，发给设备的 ICE 地址 %v", base, connect.CallbackPath, urls)
 	return &connect.Server{Domain: c.Domain, BaseURL: base, Store: &connect.Store{Dir: c.Dir}, ICEURLs: urls,
-		TURNSecret: secret, Google: connect.Google{ClientID: c.GoogleID, ClientSecret: c.GoogleSecret}}, nil
+		TURNSecret: secret, Google: connect.Google{ClientID: c.GoogleID, ClientSecret: c.GoogleSecret},
+		AllowEmails: splitCSV(c.ConnectAllow), DenyEmails: splitCSV(c.ConnectDeny)}, nil
 }
 
 func (c config) turnSecret() ([]byte, error) {
@@ -304,12 +323,86 @@ func startTURN(c config, secret []byte) error {
 			return fmt.Errorf("DIALHOME_TURN_PORTS 要写成 49152-65535：%q", c.TURNPorts)
 		}
 	}
+	var rateBytes, maxBytes int64
+	if c.TURNRateMB < 0 {
+		rateBytes = -1
+	} else if c.TURNRateMB > 0 {
+		rateBytes = c.TURNRateMB << 20
+	}
+	if c.TURNMaxMB < 0 {
+		maxBytes = -1
+	} else if c.TURNMaxMB > 0 {
+		maxBytes = c.TURNMaxMB << 20
+	}
 	if _, err := connect.StartTURN(connect.TURNConfig{Listen: c.TURNListen, PublicIP: ip, Secret: secret,
-		Realm: realm, MinPort: lo, MaxPort: hi}); err != nil {
+		Realm: realm, MinPort: lo, MaxPort: hi,
+		MaxAllocPerAccount: c.TURNMaxAllocPerAcct, MaxAllocTotal: c.TURNMaxAllocTotal,
+		RateBytesPerSec: rateBytes, MaxBytesPerAlloc: maxBytes}); err != nil {
 		return fmt.Errorf("TURN 起不来（%s）: %w", c.TURNListen, err)
 	}
 	log.Printf("Connect：TURN 在 %s，中转地址 %s", c.TURNListen, ip)
 	return nil
+}
+
+func splitCSV(s string) []string {
+	var out []string
+	for _, p := range strings.Split(s, ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func connectCmd() *cobra.Command {
+	cmd := &cobra.Command{Use: "connect", Short: "管理 Gerdr Connect 账号（查看 / 封禁 / 解封）"}
+	cmd.AddCommand(&cobra.Command{
+		Use:   "accounts",
+		Short: "列出登录过 Gerdr Connect 的账号",
+		Args:  cobra.NoArgs,
+		RunE: func(*cobra.Command, []string) error {
+			st := &connect.Store{Dir: load().Dir}
+			accts := st.Accounts()
+			if len(accts) == 0 {
+				fmt.Println("  还没有账号登录过。")
+				return nil
+			}
+			for _, a := range accts {
+				state := "ok"
+				if a.Banned {
+					state = "banned"
+				}
+				fmt.Printf("  %-36s  %-8s  设备 %d  创建 %s\n", a.Email, state, len(st.Devices(a.Sub)),
+					time.Unix(a.Created, 0).Local().Format(time.DateTime))
+			}
+			return nil
+		},
+	})
+	ban := func(banned bool, verb string) *cobra.Command {
+		return &cobra.Command{
+			Use:   verb + " <邮箱或 sub>",
+			Short: map[bool]string{true: "封禁一个 Gerdr Connect 账号（拒绝登录并断开在线连接）", false: "解封一个 Gerdr Connect 账号"}[banned],
+			Args:  cobra.ExactArgs(1),
+			RunE: func(_ *cobra.Command, args []string) error {
+				st := &connect.Store{Dir: load().Dir}
+				a, ok, err := st.SetBanned(args[0], banned)
+				if err != nil {
+					return err
+				}
+				if !ok {
+					return fmt.Errorf("找不到账号：%s", args[0])
+				}
+				if banned {
+					fmt.Printf("  已封禁 %s（运行中的服务会自动踢掉在线设备；已发出的 TURN 凭据最多 2 小时后失效）。\n", a.Email)
+				} else {
+					fmt.Printf("  已解封 %s。\n", a.Email)
+				}
+				return nil
+			},
+		}
+	}
+	cmd.AddCommand(ban(true, "ban"), ban(false, "unban"))
+	return cmd
 }
 
 // turnCmd 只跑 STUN / TURN：和控制面分成两个进程时用（见 DIALHOME_TURN_LISTEN=off）。

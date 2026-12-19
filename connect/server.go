@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -27,13 +28,15 @@ import (
 const (
 	loginTTL  = 10 * time.Minute // 从 /connect/login 到 Google 回调
 	codeTTL   = 2 * time.Minute  // 从 loopback 跳转到 /connect/register
-	turnTTL   = 12 * time.Hour   // 连上时发的 TURN 凭据
+	turnTTL   = 2 * time.Hour    // TURN 凭据有效期（在线设备每半个 TTL 经 hello 刷新，老客户端照样认）
 	authWait  = 10 * time.Second // 设备要在这个时间内回应 challenge
 	maxFrame  = 64 << 10
 	pingEvery = 25 * time.Second
 	// rateBurst / rateEvery：每条连接上 "send" 消息的限速。ICE trickle 一次连接也就几十条。
 	rateBurst = 200
 	rateEvery = 20 * time.Millisecond
+	// defaultLoginRatePerMin：每个 IP 每分钟允许的 /connect/login + /connect/register 请求数。
+	defaultLoginRatePerMin = 20
 )
 
 // Google 是 OIDC 提供方。只有 Google：登录只用 Google 是定好了的。端点做成字段，测试才能指向假的。
@@ -67,12 +70,21 @@ type Server struct {
 	// BaseURL 覆盖 https://<Domain>：Connect 用单独的域名时（DIALHOME_CONNECT_DOMAIN），或者测试。
 	BaseURL string
 	HTTP    *http.Client
+	// AllowEmails：可选白名单（完整邮箱或 "@domain"）；空 = 开放注册。
+	AllowEmails []string
+	// DenyEmails：可选黑名单（完整邮箱或 "@domain"），优先级高于 AllowEmails。
+	DenyEmails []string
+	// LoginRatePerMin：每个 IP 每分钟的 /connect/login + /connect/register 上限；0 用默认 20，< 0 关闭。
+	LoginRatePerMin int
+	// TURNTTL 覆盖默认的 2 小时（测试用）。
+	TURNTTL time.Duration
 
 	once    sync.Once
 	mu      sync.Mutex
 	logins  map[string]*pendingLogin // oauth state → 等待中的登录
 	codes   map[string]*pendingCode  // 一次性 code → 等待中的注册
 	conns   map[string]*wsConn       // 设备 id → 它当前的连接
+	limiter *ipLimiter
 	upgrade websocket.Upgrader
 }
 
@@ -102,7 +114,121 @@ func (s *Server) init() {
 		if s.HTTP == nil {
 			s.HTTP = &http.Client{Timeout: 15 * time.Second}
 		}
+		rate := s.LoginRatePerMin
+		if rate == 0 {
+			rate = defaultLoginRatePerMin
+		}
+		if rate > 0 {
+			s.limiter = newIPLimiter(rate, time.Minute)
+		}
 	})
+}
+
+func (s *Server) turnDuration() time.Duration {
+	if s.TURNTTL > 0 {
+		return s.TURNTTL
+	}
+	return turnTTL
+}
+
+// emailMatches 判断邮箱是否命中一条规则（完整邮箱，或 "@example.com" 形式的域名后缀）。
+func emailMatches(email string, rules []string) bool {
+	email = strings.ToLower(strings.TrimSpace(email))
+	for _, r := range rules {
+		r = strings.ToLower(strings.TrimSpace(r))
+		if r == "" {
+			continue
+		}
+		if strings.HasPrefix(r, "@") {
+			if strings.HasSuffix(email, r) {
+				return true
+			}
+		} else if email == r {
+			return true
+		}
+	}
+	return false
+}
+
+// accountAllowed 判断账号是否允许使用 Connect（黑名单 / Store 封禁 / 白名单）。
+func (s *Server) accountAllowed(sub, email string) bool {
+	if emailMatches(email, s.DenyEmails) {
+		return false
+	}
+	if len(s.AllowEmails) > 0 && !emailMatches(email, s.AllowEmails) {
+		return false
+	}
+	if sub != "" {
+		if acct, ok := s.Store.Account(sub); ok && acct.Banned {
+			return false
+		}
+	}
+	return true
+}
+
+// clientIP 取请求的来源 IP：只有来源本身是内网/回环（同机或 overlay 网络里的 Traefik / nginx）时
+// 才信任 X-Forwarded-For / X-Real-IP，公网直连时忽略伪造头。
+func clientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	ip := net.ParseIP(host)
+	if ip != nil && (ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast()) {
+		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+			if first, _, _ := strings.Cut(xff, ","); strings.TrimSpace(first) != "" {
+				return strings.TrimSpace(first)
+			}
+		}
+		if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
+			return xri
+		}
+	}
+	return host
+}
+
+type ipBucket struct {
+	count int
+	reset time.Time
+}
+
+type ipLimiter struct {
+	limit  int
+	window time.Duration
+	mu     sync.Mutex
+	seen   map[string]*ipBucket
+	lastGC time.Time
+}
+
+func newIPLimiter(limit int, window time.Duration) *ipLimiter {
+	return &ipLimiter{limit: limit, window: window, seen: map[string]*ipBucket{}, lastGC: time.Now()}
+}
+
+func (l *ipLimiter) allow(ip string) bool {
+	if l == nil {
+		return true
+	}
+	now := time.Now()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if now.Sub(l.lastGC) > l.window || len(l.seen) > 10000 {
+		for k, b := range l.seen {
+			if now.After(b.reset) {
+				delete(l.seen, k)
+			}
+		}
+		l.lastGC = now
+	}
+	b := l.seen[ip]
+	if b == nil || now.After(b.reset) {
+		l.seen[ip] = &ipBucket{count: 1, reset: now.Add(l.window)}
+		return true
+	}
+	if b.count >= l.limit {
+		return false
+	}
+	b.count++
+	return true
 }
 
 func (s *Server) base() string {
@@ -146,6 +272,10 @@ func (s *Server) gc() {
 // login：本机上的客户端监听 127.0.0.1:<port>，在浏览器里打开这个地址。PKCE 把它将拿到的 code 绑在只有它
 // 持有的 verifier 上，所以路上被看到的 code（浏览器历史、本机的恶意页面）拿去也没用。
 func (s *Server) login(w http.ResponseWriter, r *http.Request) {
+	if !s.limiter.allow(clientIP(r)) {
+		http.Error(w, "too many requests", http.StatusTooManyRequests)
+		return
+	}
 	q := r.URL.Query()
 	port, err := strconv.Atoi(q.Get("port"))
 	challenge, state := q.Get("challenge"), q.Get("state")
@@ -211,12 +341,22 @@ func (s *Server) callback(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Google sign-in failed: "+err.Error(), http.StatusBadGateway)
 		return
 	}
+	if !s.accountAllowed(sub, email) {
+		http.Error(w, "this account is not allowed on this server", http.StatusForbidden)
+		return
+	}
 	if _, err := s.Store.UpsertAccount(sub, email); err != nil {
 		http.Error(w, "storage error", http.StatusInternalServerError)
 		return
 	}
 	code := randToken(24)
 	s.mu.Lock()
+	s.gc()
+	if len(s.codes) > 10000 {
+		s.mu.Unlock()
+		http.Error(w, "busy", http.StatusTooManyRequests)
+		return
+	}
 	s.codes[code] = &pendingCode{sub: sub, email: email, challenge: p.challenge, created: time.Now()}
 	s.mu.Unlock()
 	http.Redirect(w, r, fmt.Sprintf("http://127.0.0.1:%d/callback?%s", p.port,
@@ -297,6 +437,10 @@ func (s *Server) exchange(ctx context.Context, code, nonce string) (sub, email s
 }
 
 func (s *Server) register(w http.ResponseWriter, r *http.Request) {
+	if !s.limiter.allow(clientIP(r)) {
+		http.Error(w, "too many requests", http.StatusTooManyRequests)
+		return
+	}
 	var req registerReq
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8<<10)).Decode(&req); err != nil {
 		http.Error(w, "bad request", http.StatusBadRequest)
@@ -310,6 +454,10 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 	if p == nil || time.Since(p.created) > codeTTL ||
 		subtle.ConstantTimeCompare([]byte(base64.RawURLEncoding.EncodeToString(sum[:])), []byte(p.challenge)) != 1 {
 		http.Error(w, "sign-in code expired or invalid", http.StatusUnauthorized)
+		return
+	}
+	if !s.accountAllowed(p.sub, p.email) {
+		http.Error(w, "this account is not allowed on this server", http.StatusForbidden)
 		return
 	}
 	switch req.Kind {
@@ -376,7 +524,13 @@ func (s *Server) ws(w http.ResponseWriter, r *http.Request) {
 		c.Close()
 		return
 	}
-	if _, ok := s.Store.Account(d.Account); !ok {
+	acct, ok := s.Store.Account(d.Account)
+	if !ok {
+		c.Close()
+		return
+	}
+	if !s.accountAllowed(acct.Sub, acct.Email) {
+		_ = c.WriteJSON(msg{T: "error", Error: "this account is not allowed on this server"})
 		c.Close()
 		return
 	}
@@ -390,8 +544,7 @@ func (s *Server) ws(w http.ResponseWriter, r *http.Request) {
 	}
 	s.Store.Seen(d.ID)
 	go s.writer(conn)
-	acct, _ := s.Store.Account(d.Account)
-	conn.send(msg{T: "hello", Device: d.ID, Email: acct.Email, ICE: s.iceFor(d.ID)})
+	conn.send(msg{T: "hello", Device: d.ID, Email: acct.Email, ICE: s.iceFor(d.Account, d.ID)})
 	s.broadcast(d.Account)
 	s.reader(conn)
 	conn.close()
@@ -407,6 +560,12 @@ func (s *Server) ws(w http.ResponseWriter, r *http.Request) {
 func (s *Server) writer(c *wsConn) {
 	t := time.NewTicker(pingEvery)
 	defer t.Stop()
+	refreshEvery := s.turnDuration() / 2
+	if refreshEvery < time.Second {
+		refreshEvery = time.Second
+	}
+	refresh := time.NewTicker(refreshEvery)
+	defer refresh.Stop()
 	for {
 		select {
 		case m := <-c.out:
@@ -418,6 +577,21 @@ func (s *Server) writer(c *wsConn) {
 		case <-t.C:
 			_ = c.c.SetWriteDeadline(time.Now().Add(10 * time.Second))
 			if err := c.c.WriteMessage(websocket.PingMessage, nil); err != nil {
+				c.close()
+				return
+			}
+		case <-refresh.C:
+			// 每半个 TURN TTL 推送一次新的 hello，让一直在线的设备无缝拿到新鲜 TURN 凭据；
+			// 如果账号在这期间被封禁，也在这里及时踢掉。
+			acct, ok := s.Store.Account(c.device.Account)
+			if !ok || !s.accountAllowed(acct.Sub, acct.Email) {
+				_ = c.c.SetWriteDeadline(time.Now().Add(5 * time.Second))
+				_ = c.c.WriteJSON(msg{T: "error", Error: "this account is not allowed on this server"})
+				c.close()
+				return
+			}
+			_ = c.c.SetWriteDeadline(time.Now().Add(10 * time.Second))
+			if err := c.c.WriteJSON(msg{T: "hello", Device: c.device.ID, Email: acct.Email, ICE: s.iceFor(c.device.Account, c.device.ID)}); err != nil {
 				c.close()
 				return
 			}
@@ -436,9 +610,13 @@ func (s *Server) reader(c *wsConn) {
 		if err := c.c.ReadJSON(&m); err != nil {
 			return
 		}
-		// 这期间设备可能已经被（别的设备）删掉了：马上停止服务它。
+		// 这期间设备可能已经被（别的设备）删掉了，或账号被封禁：马上停止服务它。
 		if _, ok := s.Store.Device(c.device.ID); !ok {
 			c.send(msg{T: "error", Error: "this device was removed from the account"})
+			return
+		}
+		if acct, ok := s.Store.Account(c.device.Account); !ok || !s.accountAllowed(acct.Sub, acct.Email) {
+			c.send(msg{T: "error", Error: "this account is not allowed on this server"})
 			return
 		}
 		switch m.T {
@@ -513,8 +691,8 @@ func (s *Server) broadcast(account string) {
 }
 
 // iceFor：给这台设备的 STUN / TURN 服务器，带上 TURN 凭据（TURN REST API 的做法：用户名
-// "<expiry>:<device>"，密码 HMAC-SHA1(secret, username)；turn.go 按同样的规则校验）。
-func (s *Server) iceFor(device string) []ICEServer {
+// "<expiry>:<account>:<device>"，密码 HMAC-SHA1(secret, username)；turn.go 按同样的规则校验并按账号计配额）。
+func (s *Server) iceFor(account, device string) []ICEServer {
 	var stun, turn []string
 	for _, u := range s.ICEURLs {
 		if strings.HasPrefix(u, "turn:") || strings.HasPrefix(u, "turns:") {
@@ -528,7 +706,7 @@ func (s *Server) iceFor(device string) []ICEServer {
 		out = append(out, ICEServer{URLs: stun})
 	}
 	if len(turn) > 0 && len(s.TURNSecret) > 0 {
-		user := fmt.Sprintf("%d:%s", time.Now().Add(turnTTL).Unix(), device)
+		user := fmt.Sprintf("%d:%s:%s", time.Now().Add(s.turnDuration()).Unix(), account, device)
 		out = append(out, ICEServer{URLs: turn, Username: user, Credential: turnPassword(s.TURNSecret, user)})
 	}
 	return out
