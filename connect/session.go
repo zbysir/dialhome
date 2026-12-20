@@ -62,11 +62,14 @@ type session struct {
 	ready chan struct{} // qc 设好或会话失败时关闭
 	// incoming：对方拨进来的（计入 maxSessions）
 	incoming bool
-	err      error
-	once     sync.Once
-	onDone   func()
-	mu       sync.Mutex // tr / qc 由建会话的 goroutine 设置，close 来读
-	closed   bool
+	// direct: the attempt under way leaves TURN out on both ends (no relay candidates of ours, the other side's
+	// relay candidates ignored), so it either finds a direct pair or fails fast. See attempts.
+	direct bool
+	err    error
+	once   sync.Once
+	onDone func()
+	mu     sync.Mutex // tr / qc 由建会话的 goroutine 设置，close 来读
+	closed bool
 }
 
 // set 在 transport / 连接建好时记下来；这期间会话已经关了就返回 false（调用方再把刚建好的关掉）。
@@ -106,7 +109,7 @@ func (s *session) close() {
 	})
 }
 
-func (c *Client) newAgent(nets []ice.NetworkType) (*ice.Agent, error) {
+func (c *Client) newAgent(nets []ice.NetworkType, direct bool) (*ice.Agent, error) {
 	c.mu.Lock()
 	servers := c.ice
 	c.mu.Unlock()
@@ -125,6 +128,8 @@ func (c *Client) newAgent(nets []ice.NetworkType) (*ice.Agent, error) {
 	types := []ice.CandidateType{ice.CandidateTypeHost, ice.CandidateTypeServerReflexive, ice.CandidateTypeRelay}
 	if c.cfg.ForceRelay {
 		types = []ice.CandidateType{ice.CandidateTypeRelay}
+	} else if direct {
+		types = []ice.CandidateType{ice.CandidateTypeHost, ice.CandidateTypeServerReflexive}
 	}
 	return ice.NewAgent(&ice.AgentConfig{
 		Urls:           urls,
@@ -174,8 +179,11 @@ func (c *Client) onCandidate(from string, d json.RawMessage) {
 		return
 	}
 	s.mu.Lock()
-	a := s.agent
+	a, direct := s.agent, s.direct
 	s.mu.Unlock()
+	if direct && cand.Type() == ice.CandidateTypeRelay {
+		return
+	}
 	if a != nil {
 		_ = a.AddRemoteCandidate(cand)
 	}
@@ -273,22 +281,29 @@ func (c *Client) sessionTo(ctx context.Context, device string) (*session, error)
 // attempts：一次拨号按顺序怎么试。pion 的 controlling agent 会提名回应了检查的最好那一对，之后一直提名它，
 // 不会换别的；如果这一对紧接着就不通了（Mac 自己的 IPv6 隐私地址、代理 TUN 和虚拟机网桥的地址都碰到过：
 // 测试里大约五个会话有一个建不起来），会话就建不起来。换一个新的 agent 从头来，通常能挑到能用的一对，
-// 所以一次拨号是试几次短的，而不是一次长的：先只用 IPv4（打洞和 TURN 反正都在这上面），
-// 再加上 IPv6，给只有 IPv6 通的网络。
+// 所以一次拨号是试几次短的，而不是一次长的。
+//
+// The first attempt is direct only (IPv4 and IPv6, no TURN on either end). Without it a phone on a mobile network
+// never went direct: its IPv4 sits behind carrier NAT, the IPv4-only attempt came up on TURN (which always works
+// there), and the IPv6 attempts that could have gone straight to the computer never ran. A session doesn't move
+// off TURN once it's up, so the order is what decides. The rest is as before: IPv4 first (punching and TURN both
+// live there), then IPv4 + IPv6.
 var attempts = []struct {
 	nets    []ice.NetworkType
+	direct  bool
 	timeout time.Duration
 }{
-	{[]ice.NetworkType{ice.NetworkTypeUDP4}, 6 * time.Second},
-	{[]ice.NetworkType{ice.NetworkTypeUDP4}, 6 * time.Second},
-	{[]ice.NetworkType{ice.NetworkTypeUDP4, ice.NetworkTypeUDP6}, 9 * time.Second},
-	{[]ice.NetworkType{ice.NetworkTypeUDP4, ice.NetworkTypeUDP6}, 9 * time.Second},
+	{[]ice.NetworkType{ice.NetworkTypeUDP4, ice.NetworkTypeUDP6}, true, 5 * time.Second},
+	{[]ice.NetworkType{ice.NetworkTypeUDP4}, false, 6 * time.Second},
+	{[]ice.NetworkType{ice.NetworkTypeUDP4}, false, 6 * time.Second},
+	{[]ice.NetworkType{ice.NetworkTypeUDP4, ice.NetworkTypeUDP6}, false, 9 * time.Second},
+	{[]ice.NetworkType{ice.NetworkTypeUDP4, ice.NetworkTypeUDP6}, false, 9 * time.Second},
 }
 
 func (c *Client) establish(s *session) {
 	var err error
 	for _, at := range attempts {
-		if err = c.dialSession(s, at.nets, at.timeout); err == nil || c.ctx.Err() != nil {
+		if err = c.dialSession(s, at.nets, at.direct, at.timeout); err == nil || c.ctx.Err() != nil {
 			break
 		}
 		c.cfg.Logf("connect: session to %s: %v; trying again", s.peer, err)
@@ -307,10 +322,10 @@ func (c *Client) establish(s *session) {
 }
 
 // dialSession 试一次：新的 agent、新的会话 id（对方当成新会话），失败了就拆掉。
-func (c *Client) dialSession(s *session, nets []ice.NetworkType, timeout time.Duration) (err error) {
+func (c *Client) dialSession(s *session, nets []ice.NetworkType, direct bool, timeout time.Duration) (err error) {
 	ctx, cancel := context.WithTimeout(c.ctx, timeout)
 	defer cancel()
-	a, err := c.newAgent(nets)
+	a, err := c.newAgent(nets, direct)
 	if err != nil {
 		return err
 	}
@@ -320,7 +335,7 @@ func (c *Client) dialSession(s *session, nets []ice.NetworkType, timeout time.Du
 	c.sessions[s.id] = s
 	c.mu.Unlock()
 	s.mu.Lock()
-	s.agent = a
+	s.agent, s.direct = a, direct
 	s.mu.Unlock()
 	var tr *quic.Transport
 	defer func() {
@@ -406,7 +421,7 @@ func (c *Client) onOffer(from string, e envelope) {
 	}
 	c.mu.Unlock()
 	// 两种地址族都开：候选对只在同一族里配，所以这次用哪些网络由拨出方决定。
-	a, err := c.newAgent([]ice.NetworkType{ice.NetworkTypeUDP4, ice.NetworkTypeUDP6}) // 自己会拿 c.mu
+	a, err := c.newAgent([]ice.NetworkType{ice.NetworkTypeUDP4, ice.NetworkTypeUDP6}, false) // 自己会拿 c.mu
 	if err != nil {
 		c.respond(from, e, nil, err)
 		return
