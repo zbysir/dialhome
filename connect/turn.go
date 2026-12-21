@@ -13,8 +13,8 @@ import (
 
 const (
 	// DefaultMaxAllocPerAccount 是每个账号（或老格式下的每台设备）同时能占用的 TURN allocation 上限。
-	// 一次 ICE 协商一般只占 1–2 个，给 8 个足够多台设备并发使用，同时挡住单人打爆中继端口池。
-	DefaultMaxAllocPerAccount = 8
+	// 多网卡设备同时开 UDP/TCP TURN 时，单次会话两端合计可能占 4–8 个；给 24 个既够多台设备并发和重试，也能挡住单人打爆中继端口池。
+	DefaultMaxAllocPerAccount = 24
 	// DefaultMaxAllocTotal 是这台 TURN 实例全局同时活跃的 allocation 上限。
 	DefaultMaxAllocTotal = 500
 	// DefaultTURNRateBytesPerSec 是单条 allocation 的转发速率上限（默认 5 MB/s = 40 Mbps）。

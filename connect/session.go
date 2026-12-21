@@ -135,7 +135,8 @@ func (c *Client) newAgent(nets []ice.NetworkType) (*ice.Agent, error) {
 		MulticastDNSMode: ice.MulticastDNSModeDisabled,
 		// 链路本地 IPv6（fe80::）过不了路由器，而且在有虚拟机网桥的 Mac 上，同一个 fe80 地址会出现在好几个网卡上：
 		// 用它的候选对被选中后几秒就断（测试里大约五次有一次连不上）。全局地址和私有地址已经覆盖了所有真实的路径。
-		IPFilter: func(ip net.IP) bool { return !ip.IsLinkLocalUnicast() },
+		// 198.18.0.0/15（RFC 2544）是代理 TUN 用来分配假 IP 的网段：外部设备连不到它，放进候选只会干扰选路并让 STUN/TURN 占用翻倍。
+		IPFilter: func(ip net.IP) bool { return !ip.IsLinkLocalUnicast() && !isFakeIP(ip) },
 		// 虚拟机和容器的网桥（OrbStack、Docker Desktop、Parallels、UTM）只通到本机里的客户机。
 		InterfaceFilter: func(name string) bool {
 			return !strings.HasPrefix(name, "bridge") && !strings.HasPrefix(name, "vmenet") && !strings.HasPrefix(name, "docker") &&
@@ -449,10 +450,20 @@ func (c *Client) onOffer(from string, e envelope) {
 		c.respond(from, e, nil, errors.New("this device doesn't accept connections"))
 		return
 	}
+	var stale []*session
 	c.mu.Lock()
 	n := 0
 	for _, s := range c.sessions {
 		if s.incoming {
+			// 对方重试换了新的 offer：同一 peer 还在等 ICE/QUIC 建链的旧会话已经作废，
+			// 立刻关掉释放它的 ICE agent 和 TURN allocation，不等 30s iceTimeout 才回收。
+			s.mu.Lock()
+			pending := s.peer == from && s.qc == nil
+			s.mu.Unlock()
+			if pending {
+				stale = append(stale, s)
+				continue
+			}
 			n++
 		}
 	}
@@ -462,6 +473,9 @@ func (c *Client) onOffer(from string, e envelope) {
 		return
 	}
 	c.mu.Unlock()
+	for _, s := range stale {
+		s.close()
+	}
 	// 两种地址族都开：候选对只在同一族里配，所以这次用哪些网络由拨出方决定。
 	a, err := c.newAgent([]ice.NetworkType{ice.NetworkTypeUDP4, ice.NetworkTypeUDP6}) // 自己会拿 c.mu
 	if err != nil {
@@ -609,6 +623,12 @@ var (
 	serverTLSOnce sync.Once
 	serverTLSConf *tls.Config
 )
+
+// isFakeIP 判断是不是 RFC 2544（198.18.0.0/15），代理 TUN 常用它做 fake-IP 网卡地址。
+func isFakeIP(ip net.IP) bool {
+	v4 := ip.To4()
+	return v4 != nil && v4[0] == 198 && (v4[1]&0xfe) == 18
+}
 
 // serverTLS：QUIC 要一张证书；临时自签的就行，反正没人校验（见包注释）。
 func serverTLS() *tls.Config {
