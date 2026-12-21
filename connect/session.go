@@ -267,7 +267,56 @@ func (c *Client) sessionTo(ctx context.Context, device string) (*session, error)
 		return c.sessionTo(ctx, device)
 	default:
 	}
+	if !s.heard(ctx) {
+		s.close()
+		return c.sessionTo(ctx, device)
+	}
 	return s, nil
+}
+
+// heard: has the other device answered lately, so a stream opened on this session will get through? A session can
+// be dead while nothing here knows yet: a phone's App put to sleep (Android's Doze cuts its network, the TURN
+// allocation and the NAT mapping go away) wakes with the session still "up", because QUIC's idle timeout (60 s) and
+// ICE's disconnected timer didn't run meanwhile. Streams opened on it then hang until those fire: the App sat on
+// "connecting" for a minute while a fresh session took 3 s. ICE keepalives cross every 2 s both ways on a live pair,
+// so nothing from the other side for 5 s means it's in doubt: wait up to 3 s for one (the keepalive that the waking
+// agent sends now gets its answer), else the caller makes a new session.
+func (s *session) heard(ctx context.Context) bool {
+	s.mu.Lock()
+	a := s.agent
+	s.mu.Unlock()
+	if a == nil {
+		return false
+	}
+	// The nominated pair's stats, read live each time (GetSelectedCandidatePair hands out a copy whose candidates
+	// have new ids, so it can't be matched against the stats)
+	last := func() (t time.Time) {
+		for _, st := range a.GetCandidatePairsStats() {
+			if !st.Nominated {
+				continue
+			}
+			for _, x := range []time.Time{st.LastResponseTimestamp, st.LastRequestReceivedTimestamp, st.LastPacketReceivedTimestamp} {
+				if x.After(t) {
+					t = x
+				}
+			}
+		}
+		return t
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if time.Since(last()) < 5*time.Second {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
 }
 
 // attempts：一次拨号按顺序怎么试。pion 的 controlling agent 会提名回应了检查的最好那一对，之后一直提名它，
