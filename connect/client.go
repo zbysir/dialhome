@@ -18,6 +18,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -396,6 +397,10 @@ func (c *Client) probeWS() {
 }
 
 func localIPSignature() string {
+	// Android 11+ 普通 App 调 net.InterfaceAddrs 会触发 netlink SELinux audit 告警，手机端改由 ConnectivityManager 调 NetworkChanged。
+	if runtime.GOOS == "android" {
+		return ""
+	}
 	addrs, err := net.InterfaceAddrs()
 	if err != nil || len(addrs) == 0 {
 		return ""

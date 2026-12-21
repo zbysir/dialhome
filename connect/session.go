@@ -35,6 +35,9 @@ const (
 	failedICE         = 25 * time.Second
 	disconnected      = 8 * time.Second
 	stunGatherTimeout = 2 * time.Second         // 缩短不可达 / fake-IP STUN 的收集超时（pion 默认 5s）
+	checkInterval     = 80 * time.Millisecond   // 建链探测节奏（pion 默认 200ms）
+	srflxAcceptWait   = 200 * time.Millisecond  // STUN 打洞回包后等待直连的最小时间（pion 默认 500ms）
+	prflxAcceptWait   = 300 * time.Millisecond  // 对端探测先于信令到达时的等待时间（pion 默认 1000ms）
 	relayAcceptWait   = 1200 * time.Millisecond // 给直连候选 1.2s 优先机会，之后立刻接受 TURN（pion 默认 2s）
 )
 
@@ -147,7 +150,7 @@ func (c *Client) newAgent(nets []ice.NetworkType, relayOnly bool) (*ice.Agent, e
 		}
 	}
 	failed, disc, keep := failedICE, disconnected, 2*time.Second
-	stunTO := stunGatherTimeout
+	stunTO, checkInt := stunGatherTimeout, checkInterval
 	cfg := &ice.AgentConfig{
 		Urls:                urls,
 		NetworkTypes:        nets,
@@ -155,6 +158,7 @@ func (c *Client) newAgent(nets []ice.NetworkType, relayOnly bool) (*ice.Agent, e
 		FailedTimeout:       &failed,
 		DisconnectedTimeout: &disc,
 		KeepaliveInterval:   &keep,
+		CheckInterval:       &checkInt,
 		STUNGatherTimeout:   &stunTO,
 	}
 	if relay {
@@ -162,8 +166,10 @@ func (c *Client) newAgent(nets []ice.NetworkType, relayOnly bool) (*ice.Agent, e
 		// 无论本机有多少个虚拟/VPN/多网 IP 都只占 1 套 UDP+TCP allocation，且 RelayAcceptanceMinWait 自动为 0。
 		cfg.CandidateTypes = []ice.CandidateType{ice.CandidateTypeRelay}
 	} else {
-		relayWait := relayAcceptWait
+		srflxWait, prflxWait, relayWait := srflxAcceptWait, prflxAcceptWait, relayAcceptWait
 		cfg.CandidateTypes = []ice.CandidateType{ice.CandidateTypeHost, ice.CandidateTypeServerReflexive, ice.CandidateTypeRelay}
+		cfg.SrflxAcceptanceMinWait = &srflxWait
+		cfg.PrflxAcceptanceMinWait = &prflxWait
 		cfg.RelayAcceptanceMinWait = &relayWait
 		// 链路本地 IPv6（fe80::）过不了路由器，而且在有虚拟机网桥的 Mac 上，同一个 fe80 地址会出现在好几个网卡上：
 		// 用它的候选对被选中后几秒就断（测试里大约五次有一次连不上）。全局地址和私有地址已经覆盖了所有真实的路径。
