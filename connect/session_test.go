@@ -4,10 +4,13 @@ import (
 	"context"
 	"io"
 	"net"
+	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
 	"github.com/pion/ice/v4"
 )
 
@@ -170,5 +173,58 @@ func TestRelayOnlyAttemptConnectsFast(t *testing.T) {
 	}
 	if string(buf) != "ping" {
 		t.Fatalf("got %q, want ping", buf)
+	}
+}
+
+// 控制面 WebSocket 半开假死（写入成功但对端不再回 Pong）时，NetworkChanged 应在 clientPongWait 内断开并自动重连，而不是干等 75s。
+func TestHalfOpenWSReconnectsFastOnNetworkChanged(t *testing.T) {
+	origPing, origPong, origIP := clientPingEvery, clientPongWait, ipCheckEvery
+	clientPingEvery, clientPongWait, ipCheckEvery = 5*time.Second, 200*time.Millisecond, 5*time.Second
+	t.Cleanup(func() { clientPingEvery, clientPongWait, ipCheckEvery = origPing, origPong, origIP })
+
+	g := newFakeGoogle(t)
+	srv := &Server{
+		Store:  &Store{Dir: serverDir(t)},
+		Google: Google{ClientID: "cid", ClientSecret: "secret", AuthURL: g.srv.URL + "/auth", TokenURL: g.srv.URL + "/token"},
+	}
+	baseHandler := srv.Handler()
+	var dials atomic.Int32
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == WSPath && dials.Add(1) == 1 {
+			// 第 1 次连接：走完 challenge/auth/hello 后故意不再读（模拟切网后 TCP 半开黑洞，不回 Pong）。
+			ws, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer ws.Close()
+			_ = ws.WriteJSON(msg{T: "challenge", Nonce: "n1"})
+			var a msg
+			if err := ws.ReadJSON(&a); err != nil {
+				return
+			}
+			_ = ws.WriteJSON(msg{T: "hello", Device: a.Device, Email: "user-1@example.com"})
+			// 卡住不读不回，直到测试结束或客户端主动关掉连接
+			time.Sleep(5 * time.Second)
+			return
+		}
+		baseHandler.ServeHTTP(w, r)
+	}))
+	srv.BaseURL = h.URL
+	defer h.Close()
+
+	dir := login(t, h.URL, "mac", KindHost)
+	c := start(t, dir, true)
+	if dials.Load() != 1 {
+		t.Fatalf("expected 1 dial, got %d", dials.Load())
+	}
+
+	t0 := time.Now()
+	c.NetworkChanged()
+	waitFor(t, "reconnected after half-open WS", func() bool {
+		return dials.Load() >= 2 && c.Status().Connected
+	})
+	if d := time.Since(t0); d > 2*time.Second {
+		t.Fatalf("reconnect after half-open WS took too long: %v", d)
 	}
 }

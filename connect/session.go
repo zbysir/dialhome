@@ -456,6 +456,10 @@ func (c *Client) dialSession(s *session, at attempt) (err error) {
 	}
 	var ans answer
 	if err := wait(ctx, &ans); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			// 对方没回 offer：也可能是自己这条控制面 WebSocket 半开假死了，立刻探测一次。
+			c.probeWS()
+		}
 		return fmt.Errorf("the other device didn't answer: %w", err)
 	}
 	conn, err := a.Dial(ctx, ans.Ufrag, ans.Pwd)

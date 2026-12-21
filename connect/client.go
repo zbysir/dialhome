@@ -18,14 +18,25 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
 )
 
 const keyPEMType = "GERDR CONNECT KEY"
+
+var (
+	// clientPingEvery：客户端主动发 WebSocket Ping 的间隔，避免切网后半开连接干等服务端 75s 才判死。
+	clientPingEvery = 10 * time.Second
+	// clientPongWait：Ping 发出后在这个时间内没收到 Pong 或任何消息，判定连接假死立刻关闭重连。
+	clientPongWait = 3 * time.Second
+	// ipCheckEvery：定期检查本机 IP 集合变化（切 Wi-Fi / 热点），变化时立刻触发一次探测。
+	ipCheckEvery = 2 * time.Second
+)
 
 // Identity 是这台设备的登录信息：哪个服务器、在上面是哪个设备 id、账号的 email。私钥就放在旁边
 // （connect.key），从不离开这台设备。
@@ -252,9 +263,11 @@ type Client struct {
 	onChange  []func()
 	sessions  map[string]*session // 按会话 id（两个方向都有）
 	toDevice  map[string]*session // 拨出方：到每台设备的当前会话
-	accept    chan net.Conn
-	ready     chan struct{} // 收到第一个 hello 时关闭
-	readyOnce sync.Once
+	accept      chan net.Conn
+	ready       chan struct{} // 收到第一个 hello 时关闭
+	readyOnce   sync.Once
+	probeCh     chan struct{} // 触发一次 WebSocket 存活探测（切网、offer 超时）
+	reconnectCh chan struct{} // 唤醒 loop 退避等待，切网后立刻重连
 }
 
 // envelope 是两台设备之间邮箱消息的 body。
@@ -288,6 +301,7 @@ func Start(cfg Config) (*Client, error) {
 		pending: map[string]chan envelope{}, handlers: map[string]Handler{},
 		sessions: map[string]*session{}, toDevice: map[string]*session{},
 		accept: make(chan net.Conn, 16), ready: make(chan struct{}),
+		probeCh: make(chan struct{}, 1), reconnectCh: make(chan struct{}, 1),
 	}
 	go c.loop()
 	return c, nil
@@ -364,6 +378,43 @@ func (c *Client) Remove(id string) error { return c.write(msg{T: "remove", ID: i
 // Rename 给这台设备改名。
 func (c *Client) Rename(name string) error { return c.write(msg{T: "rename", Name: name}) }
 
+// NetworkChanged 在系统网络切换（Wi-Fi / 蜂窝 / 热点）时调用：立刻探测控制面 WebSocket 是否还活着
+// （半开假死会在 clientPongWait 内关掉并重连），若正处于重连退避期则立刻唤醒重连。
+func (c *Client) NetworkChanged() {
+	c.probeWS()
+	select {
+	case c.reconnectCh <- struct{}{}:
+	default:
+	}
+}
+
+func (c *Client) probeWS() {
+	select {
+	case c.probeCh <- struct{}{}:
+	default:
+	}
+}
+
+func localIPSignature() string {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil || len(addrs) == 0 {
+		return ""
+	}
+	var ips []string
+	for _, a := range addrs {
+		ipNet, ok := a.(*net.IPNet)
+		if !ok || ipNet.IP == nil || ipNet.IP.IsLoopback() || ipNet.IP.IsLinkLocalUnicast() || isFakeIP(ipNet.IP) {
+			continue
+		}
+		ips = append(ips, ipNet.IP.String())
+	}
+	if len(ips) == 0 {
+		return ""
+	}
+	sort.Strings(ips)
+	return strings.Join(ips, ",")
+}
+
 func (c *Client) loop() {
 	back := time.Second
 	for c.ctx.Err() == nil {
@@ -381,16 +432,21 @@ func (c *Client) loop() {
 			c.cfg.Logf("connect: this device was removed from the account; sign in again to use Connect")
 			return
 		}
-		if time.Since(start) > time.Minute {
-			back = time.Second
+		if time.Since(start) > 10*time.Second {
+			back = 200 * time.Millisecond
 		}
 		select {
 		case <-time.After(back):
+		case <-c.reconnectCh:
+			back = 200 * time.Millisecond
 		case <-c.ctx.Done():
 			return
 		}
 		if back < 30*time.Second {
 			back *= 2
+			if back < time.Second {
+				back = time.Second
+			}
 		}
 	}
 }
@@ -431,18 +487,94 @@ func (c *Client) run() error {
 		}
 		c.mu.Unlock()
 	}()
+	var lastRx atomic.Int64
+	lastRx.Store(time.Now().UnixNano())
+	rxCh := make(chan struct{}, 1)
+	markRx := func() {
+		lastRx.Store(time.Now().UnixNano())
+		select {
+		case rxCh <- struct{}{}:
+		default:
+		}
+	}
 	ws.SetPingHandler(func(p string) error {
+		markRx()
 		_ = ws.SetReadDeadline(time.Now().Add(3 * pingEvery))
 		c.wmu.Lock()
 		defer c.wmu.Unlock()
 		return ws.WriteControl(websocket.PongMessage, []byte(p), time.Now().Add(5*time.Second))
 	})
+	ws.SetPongHandler(func(string) error {
+		markRx()
+		_ = ws.SetReadDeadline(time.Now().Add(3 * pingEvery))
+		return nil
+	})
+	runDone := make(chan struct{})
+	defer close(runDone)
+	go func() {
+		probe := func() bool {
+			select {
+			case <-rxCh:
+			default:
+			}
+			c.wmu.Lock()
+			err := ws.WriteControl(websocket.PingMessage, nil, time.Now().Add(clientPongWait))
+			c.wmu.Unlock()
+			if err != nil {
+				ws.Close()
+				return false
+			}
+			t := time.NewTimer(clientPongWait)
+			defer t.Stop()
+			select {
+			case <-rxCh:
+				return true
+			case <-runDone:
+				return false
+			case <-t.C:
+				// 半开连接假死：Ping 发进了本机内核缓冲区但一直没回包，立刻关掉触发重连。
+				ws.Close()
+				return false
+			}
+		}
+		lastIP := localIPSignature()
+		tick := time.NewTicker(ipCheckEvery)
+		defer tick.Stop()
+		for {
+			select {
+			case <-runDone:
+				return
+			case <-c.probeCh:
+				if !probe() {
+					return
+				}
+			case <-tick.C:
+				sig := localIPSignature()
+				if sig != "" && lastIP != "" && sig != lastIP {
+					lastIP = sig
+					if !probe() {
+						return
+					}
+					continue
+				}
+				if sig != "" {
+					lastIP = sig
+				}
+				if time.Since(time.Unix(0, lastRx.Load())) >= clientPingEvery {
+					if !probe() {
+						return
+					}
+				}
+			}
+		}
+	}()
 	for {
 		_ = ws.SetReadDeadline(time.Now().Add(3 * pingEvery))
 		var m msg
 		if err := ws.ReadJSON(&m); err != nil {
 			return err
 		}
+		markRx()
 		switch m.T {
 		case "hello":
 			c.mu.Lock()
