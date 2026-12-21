@@ -28,18 +28,22 @@ const (
 )
 
 const (
-	iceTimeout   = 30 * time.Second // host 这边：从收到 offer 到 QUIC 连接可用（拨出方看 attempts）
-	maxSessions  = 64               // host 上连进来的会话
-	quicIdle     = 60 * time.Second
-	quicKeep     = 15 * time.Second
-	failedICE    = 25 * time.Second
-	disconnected = 8 * time.Second
+	iceTimeout        = 30 * time.Second        // host 这边：从收到 offer 到 QUIC 连接可用（拨出方看 attempts）
+	maxSessions       = 64                      // host 上连进来的会话
+	quicIdle          = 60 * time.Second
+	quicKeep          = 15 * time.Second
+	failedICE         = 25 * time.Second
+	disconnected      = 8 * time.Second
+	stunGatherTimeout = 2 * time.Second         // 缩短不可达 / fake-IP STUN 的收集超时（pion 默认 5s）
+	relayAcceptWait   = 1200 * time.Millisecond // 给直连候选 1.2s 优先机会，之后立刻接受 TURN（pion 默认 2s）
 )
 
 type offer struct {
 	SID   string `json:"sid"`
 	Ufrag string `json:"ufrag"`
 	Pwd   string `json:"pwd"`
+	// Relay 为 true 表示拨出方本轮只走 TURN 中继（跳过所有本地 IP 候选），兼容不认此字段的老版本 host。
+	Relay bool `json:"relay,omitempty"`
 }
 
 type answer struct {
@@ -106,10 +110,28 @@ func (s *session) close() {
 	})
 }
 
-func (c *Client) newAgent(nets []ice.NetworkType) (*ice.Agent, error) {
+func (c *Client) hasTURN() bool {
 	c.mu.Lock()
 	servers := c.ice
 	c.mu.Unlock()
+	for _, s := range servers {
+		if s.Username == "" {
+			continue
+		}
+		for _, u := range s.URLs {
+			if strings.HasPrefix(u, "turn:") || strings.HasPrefix(u, "turns:") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (c *Client) newAgent(nets []ice.NetworkType, relayOnly bool) (*ice.Agent, error) {
+	c.mu.Lock()
+	servers := c.ice
+	c.mu.Unlock()
+	relay := relayOnly || c.cfg.ForceRelay
 	var urls []*stun.URI
 	for _, s := range servers {
 		for _, u := range s.URLs {
@@ -117,35 +139,43 @@ func (c *Client) newAgent(nets []ice.NetworkType) (*ice.Agent, error) {
 			if err != nil {
 				continue
 			}
+			if relay && uri.Scheme != stun.SchemeTypeTURN && uri.Scheme != stun.SchemeTypeTURNS {
+				continue
+			}
 			uri.Username, uri.Password = s.Username, s.Credential
 			urls = append(urls, uri)
 		}
 	}
 	failed, disc, keep := failedICE, disconnected, 2*time.Second
-	types := []ice.CandidateType{ice.CandidateTypeHost, ice.CandidateTypeServerReflexive, ice.CandidateTypeRelay}
-	if c.cfg.ForceRelay {
-		types = []ice.CandidateType{ice.CandidateTypeRelay}
-	}
-	return ice.NewAgent(&ice.AgentConfig{
-		Urls:           urls,
-		NetworkTypes:   nets,
-		CandidateTypes: types,
-		// mDNS 把 host 地址藏在 .local 名字后面，对方只有在同一个局域网里才解析得了。
-		// 这些地址只经控制面发给同一账号的设备。
-		MulticastDNSMode: ice.MulticastDNSModeDisabled,
-		// 链路本地 IPv6（fe80::）过不了路由器，而且在有虚拟机网桥的 Mac 上，同一个 fe80 地址会出现在好几个网卡上：
-		// 用它的候选对被选中后几秒就断（测试里大约五次有一次连不上）。全局地址和私有地址已经覆盖了所有真实的路径。
-		// 198.18.0.0/15（RFC 2544）是代理 TUN 用来分配假 IP 的网段：外部设备连不到它，放进候选只会干扰选路并让 STUN/TURN 占用翻倍。
-		IPFilter: func(ip net.IP) bool { return !ip.IsLinkLocalUnicast() && !isFakeIP(ip) },
-		// 虚拟机和容器的网桥（OrbStack、Docker Desktop、Parallels、UTM）只通到本机里的客户机。
-		InterfaceFilter: func(name string) bool {
-			return !strings.HasPrefix(name, "bridge") && !strings.HasPrefix(name, "vmenet") && !strings.HasPrefix(name, "docker") &&
-				!strings.HasPrefix(name, "veth") && !strings.HasPrefix(name, "vnic")
-		},
+	stunTO := stunGatherTimeout
+	cfg := &ice.AgentConfig{
+		Urls:                urls,
+		NetworkTypes:        nets,
+		MulticastDNSMode:    ice.MulticastDNSModeDisabled,
 		FailedTimeout:       &failed,
 		DisconnectedTimeout: &disc,
 		KeepaliveInterval:   &keep,
-	})
+		STUNGatherTimeout:   &stunTO,
+	}
+	if relay {
+		// 纯 TURN 模式：不设 IPFilter / InterfaceFilter，让 pion 直接绑 0.0.0.0:0（走系统默认路由），
+		// 无论本机有多少个虚拟/VPN/多网 IP 都只占 1 套 UDP+TCP allocation，且 RelayAcceptanceMinWait 自动为 0。
+		cfg.CandidateTypes = []ice.CandidateType{ice.CandidateTypeRelay}
+	} else {
+		relayWait := relayAcceptWait
+		cfg.CandidateTypes = []ice.CandidateType{ice.CandidateTypeHost, ice.CandidateTypeServerReflexive, ice.CandidateTypeRelay}
+		cfg.RelayAcceptanceMinWait = &relayWait
+		// 链路本地 IPv6（fe80::）过不了路由器，而且在有虚拟机网桥的 Mac 上，同一个 fe80 地址会出现在好几个网卡上：
+		// 用它的候选对被选中后几秒就断（测试里大约五次有一次连不上）。全局地址和私有地址已经覆盖了所有真实的路径。
+		// 198.18.0.0/15（RFC 2544）是代理 TUN 用来分配假 IP 的网段：外部设备连不到它，放进候选只会干扰选路并让 STUN/TURN 占用翻倍。
+		cfg.IPFilter = func(ip net.IP) bool { return !ip.IsLinkLocalUnicast() && !isFakeIP(ip) }
+		// 虚拟机和容器的网桥（OrbStack、Docker Desktop、Parallels、UTM）只通到本机里的客户机。
+		cfg.InterfaceFilter = func(name string) bool {
+			return !strings.HasPrefix(name, "bridge") && !strings.HasPrefix(name, "vmenet") && !strings.HasPrefix(name, "docker") &&
+				!strings.HasPrefix(name, "veth") && !strings.HasPrefix(name, "vnic")
+		}
+	}
+	return ice.NewAgent(cfg)
 }
 
 // trickle 边收集边把这边的候选地址发给对方。
@@ -333,20 +363,30 @@ func (s *session) heard(ctx context.Context) bool {
 // direct-only attempt first instead: 5 s lost before TURN wherever nothing direct gets through, measured on a phone
 // on 5G against a computer on an office network, 9.2 s to the first byte.) If the pair it picks dies right away (the
 // IPv6 privacy addresses above), the IPv4-only attempts after it are the old way.
-var attempts = []struct {
-	nets    []ice.NetworkType
-	timeout time.Duration
-}{
-	{[]ice.NetworkType{ice.NetworkTypeUDP4, ice.NetworkTypeUDP6}, 9 * time.Second},
-	{[]ice.NetworkType{ice.NetworkTypeUDP4}, 6 * time.Second},
-	{[]ice.NetworkType{ice.NetworkTypeUDP4}, 6 * time.Second},
-	{[]ice.NetworkType{ice.NetworkTypeUDP4, ice.NetworkTypeUDP6}, 9 * time.Second},
+type attempt struct {
+	nets      []ice.NetworkType
+	timeout   time.Duration
+	relayOnly bool
+}
+
+var attempts = []attempt{
+	// 第 1 轮：IPv4+IPv6 全候选（直连优先，1.2s 后接受 TURN）；4.5s 不通说明大概率被坏 IPv6/多网卡候选锁死，尽快切换。
+	{[]ice.NetworkType{ice.NetworkTypeUDP4, ice.NetworkTypeUDP6}, 4500 * time.Millisecond, false},
+	// 第 2 轮：仅 IPv4（避开双卡 IMS / 单向 IPv6 / 临时隐私 IPv6）。
+	{[]ice.NetworkType{ice.NetworkTypeUDP4}, 3500 * time.Millisecond, false},
+	// 第 3 轮：纯 TURN 兜底（跳过所有本地 IP / 非对称路由 / 代理与虚拟网卡，0ms 提名等待，通常 1s 内打通）。
+	{[]ice.NetworkType{ice.NetworkTypeUDP4}, 6 * time.Second, true},
+	// 第 4 轮：最后兜底（无 TURN 配置或高延迟网络）。
+	{[]ice.NetworkType{ice.NetworkTypeUDP4, ice.NetworkTypeUDP6}, 8 * time.Second, false},
 }
 
 func (c *Client) establish(s *session) {
 	var err error
 	for _, at := range attempts {
-		if err = c.dialSession(s, at.nets, at.timeout); err == nil || c.ctx.Err() != nil {
+		if at.relayOnly && !c.hasTURN() {
+			continue
+		}
+		if err = c.dialSession(s, at); err == nil || c.ctx.Err() != nil {
 			break
 		}
 		c.cfg.Logf("connect: session to %s: %v; trying again", s.peer, err)
@@ -364,11 +404,12 @@ func (c *Client) establish(s *session) {
 	}()
 }
 
-// dialSession 试一次：新的 agent、新的会话 id（对方当成新会话），失败了就拆掉。
-func (c *Client) dialSession(s *session, nets []ice.NetworkType, timeout time.Duration) (err error) {
-	ctx, cancel := context.WithTimeout(c.ctx, timeout)
+// dialSession 试一次：新的 agent、新的会话 id（对方当成新会话），失败了就异步拆掉以免阻塞下一轮。
+func (c *Client) dialSession(s *session, at attempt) (err error) {
+	ctx, cancel := context.WithTimeout(c.ctx, at.timeout)
 	defer cancel()
-	a, err := c.newAgent(nets)
+	relay := at.relayOnly || c.cfg.ForceRelay
+	a, err := c.newAgent(at.nets, relay)
 	if err != nil {
 		return err
 	}
@@ -383,13 +424,19 @@ func (c *Client) dialSession(s *session, nets []ice.NetworkType, timeout time.Du
 	var tr *quic.Transport
 	defer func() {
 		if err != nil {
-			if tr != nil {
-				tr.Close()
-			}
-			a.Close()
 			s.mu.Lock()
+			if s.agent == a {
+				s.agent = nil
+			}
 			s.tr = nil
 			s.mu.Unlock()
+			// pion 的 a.Close() 会同步等候选收集结束（<-gatherCandidateDone），放到后台关闭不拖慢下一次尝试。
+			go func(tr *quic.Transport, a *ice.Agent) {
+				if tr != nil {
+					tr.Close()
+				}
+				a.Close()
+			}(tr, a)
 		}
 	}()
 	if err := c.trickle(a, s.peer, s.id); err != nil {
@@ -400,7 +447,7 @@ func (c *Client) dialSession(s *session, nets []ice.NetworkType, timeout time.Du
 		return err
 	}
 	// 先发 offer，它在路上时开始收集候选：邮箱保序，所以我们的候选到达时对方已经建好会话了。
-	wait, err := c.start(s.peer, kindOffer, offer{SID: s.id, Ufrag: ufrag, Pwd: pwd})
+	wait, err := c.start(s.peer, kindOffer, offer{SID: s.id, Ufrag: ufrag, Pwd: pwd, Relay: relay})
 	if err != nil {
 		return err
 	}
@@ -456,11 +503,12 @@ func (c *Client) onOffer(from string, e envelope) {
 	for _, s := range c.sessions {
 		if s.incoming {
 			// 对方重试换了新的 offer：同一 peer 还在等 ICE/QUIC 建链的旧会话已经作废，
-			// 立刻关掉释放它的 ICE agent 和 TURN allocation，不等 30s iceTimeout 才回收。
+			// 立刻移出表并异步关闭释放 ICE agent 和 TURN allocation，既不阻塞读循环，也不等 30s iceTimeout。
 			s.mu.Lock()
 			pending := s.peer == from && s.qc == nil
 			s.mu.Unlock()
 			if pending {
+				delete(c.sessions, s.id)
 				stale = append(stale, s)
 				continue
 			}
@@ -474,10 +522,16 @@ func (c *Client) onOffer(from string, e envelope) {
 	}
 	c.mu.Unlock()
 	for _, s := range stale {
-		s.close()
+		go s.close()
 	}
-	// 两种地址族都开：候选对只在同一族里配，所以这次用哪些网络由拨出方决定。
-	a, err := c.newAgent([]ice.NetworkType{ice.NetworkTypeUDP4, ice.NetworkTypeUDP6}) // 自己会拿 c.mu
+	// 对方要求纯 TURN 兜底且这边也有 TURN：同步用纯 TURN UDP4，避开本机任何坏 IP 和多网卡重复分配；
+	// 否则两种地址族都开，候选对只在同一族里配，由拨出方决定本次用哪些网络。
+	relayOnly := c.cfg.ForceRelay || (o.Relay && c.hasTURN())
+	nets := []ice.NetworkType{ice.NetworkTypeUDP4, ice.NetworkTypeUDP6}
+	if relayOnly {
+		nets = []ice.NetworkType{ice.NetworkTypeUDP4}
+	}
+	a, err := c.newAgent(nets, relayOnly) // 自己会拿 c.mu
 	if err != nil {
 		c.respond(from, e, nil, err)
 		return
