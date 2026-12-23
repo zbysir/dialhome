@@ -389,7 +389,7 @@ func (c *Client) Remove(id string) error { return c.write(msg{T: "remove", ID: i
 func (c *Client) Rename(name string) error { return c.write(msg{T: "rename", Name: name}) }
 
 // NetworkChanged 在系统网络切换（Wi-Fi / 蜂窝 / 热点）时调用：立刻探测控制面 WebSocket 是否还活着
-// （半开假死会在 clientPongWait 内关掉并重连），若正处于重连退避期则立刻唤醒重连。
+// （半开假死会在 clientPongWait 内关掉并重连），若正处于重连退避期则立刻唤醒重连，正在拨号则立刻再拨一条。
 // Sessions are checked too: one made on the old network ends within seconds, not at QUIC's 60 s idle timeout.
 func (c *Client) NetworkChanged() {
 	c.probeWS()
@@ -481,7 +481,7 @@ func (c *Client) run() error {
 	}
 	ctx, cancel := c.untilWoken(c.ctx)
 	defer cancel()
-	ws, err := dialWS(ctx, d, wsURL(c.id.Server))
+	ws, err := dialWS(ctx, d, wsURL(c.id.Server), c.reconnectCh)
 	if err != nil {
 		return err
 	}

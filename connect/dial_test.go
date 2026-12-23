@@ -54,7 +54,7 @@ func TestDialHangsOnce(t *testing.T) {
 	srv := newServer(t, newFakeGoogle(t))
 	addr, _ := silentFirst(t, srv, 1)
 	t0 := time.Now()
-	ws, err := dialWS(context.Background(), &websocket.Dialer{HandshakeTimeout: 15 * time.Second}, wsURL(addr))
+	ws, err := dialWS(context.Background(), &websocket.Dialer{HandshakeTimeout: 15 * time.Second}, wsURL(addr), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,10 +64,43 @@ func TestDialHangsOnce(t *testing.T) {
 	}
 }
 
+// The network is gone for longer than a few dials: one that starts after it is back gets through, without waiting for
+// those before it to time out.
+func TestDialKeepsTrying(t *testing.T) {
+	srv := newServer(t, newFakeGoogle(t))
+	addr, _ := silentFirst(t, srv, 5)
+	t0 := time.Now()
+	ws, err := dialWS(context.Background(), &websocket.Dialer{HandshakeTimeout: 15 * time.Second}, wsURL(addr), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws.Close()
+	if d := time.Since(t0); d > 5*dialAgainAfter+time.Second {
+		t.Fatalf("connected after %v", d)
+	}
+}
+
+// The App is in front again while a dial hangs: the next one doesn't wait for the tick.
+func TestDialAgainAtOnce(t *testing.T) {
+	srv := newServer(t, newFakeGoogle(t))
+	addr, _ := silentFirst(t, srv, 1)
+	again := make(chan struct{}, 1)
+	time.AfterFunc(300*time.Millisecond, func() { again <- struct{}{} })
+	t0 := time.Now()
+	ws, err := dialWS(context.Background(), &websocket.Dialer{HandshakeTimeout: 15 * time.Second}, wsURL(addr), again)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws.Close()
+	if d := time.Since(t0); d > dialAgainAfter-500*time.Millisecond {
+		t.Fatalf("connected after %v", d)
+	}
+}
+
 func TestDialOnlyOnceWhenFine(t *testing.T) {
 	srv := newServer(t, newFakeGoogle(t))
 	addr, seen := silentFirst(t, srv, 0)
-	ws, err := dialWS(context.Background(), &websocket.Dialer{HandshakeTimeout: 15 * time.Second}, wsURL(addr))
+	ws, err := dialWS(context.Background(), &websocket.Dialer{HandshakeTimeout: 15 * time.Second}, wsURL(addr), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -83,7 +116,7 @@ func TestDialRefused(t *testing.T) {
 	addr := ln.Addr().String()
 	ln.Close()
 	t0 := time.Now()
-	_, err := dialWS(context.Background(), &websocket.Dialer{HandshakeTimeout: 15 * time.Second}, wsURL("http://"+addr))
+	_, err := dialWS(context.Background(), &websocket.Dialer{HandshakeTimeout: 15 * time.Second}, wsURL("http://"+addr), nil)
 	if err == nil || !strings.Contains(err.Error(), "refused") || time.Since(t0) > time.Second {
 		t.Fatalf("err %v after %v", err, time.Since(t0))
 	}
