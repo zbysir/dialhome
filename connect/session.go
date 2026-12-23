@@ -74,6 +74,7 @@ type session struct {
 	onDone   func()
 	mu       sync.Mutex // tr / qc 由建会话的 goroutine 设置，close 来读
 	closed   bool
+	doubt    time.Time // signs of life before this don't count (doubtSessions)
 }
 
 // set 在 transport / 连接建好时记下来；这期间会话已经关了就返回 false（调用方再把刚建好的关掉）。
@@ -271,6 +272,7 @@ func (c *Client) Path(device string) string {
 }
 
 func (c *Client) sessionTo(ctx context.Context, device string) (*session, error) {
+	c.checkWake()
 	c.mu.Lock()
 	s := c.toDevice[device]
 	if s == nil {
@@ -317,10 +319,11 @@ func (c *Client) sessionTo(ctx context.Context, device string) (*session, error)
 // ICE's disconnected timer didn't run meanwhile. Streams opened on it then hang until those fire: the App sat on
 // "connecting" for a minute while a fresh session took 3 s. ICE keepalives cross every 2 s both ways on a live pair,
 // so nothing from the other side for 5 s means it's in doubt: wait up to 3 s for one (the keepalive that the waking
-// agent sends now gets its answer), else the caller makes a new session.
+// agent sends now gets its answer), else the caller makes a new session. Right after waking even that is fooled by
+// packets that had been waiting in the socket: wake.go.
 func (s *session) heard(ctx context.Context) bool {
 	s.mu.Lock()
-	a := s.agent
+	a, doubt := s.agent, s.doubt
 	s.mu.Unlock()
 	if a == nil {
 		return false
@@ -342,10 +345,13 @@ func (s *session) heard(ctx context.Context) bool {
 	}
 	deadline := time.Now().Add(3 * time.Second)
 	for {
-		if time.Since(last()) < 5*time.Second {
+		if l := last(); time.Since(l) < 5*time.Second && l.After(doubt) {
 			return true
 		}
-		if time.Now().After(deadline) {
+		s.mu.Lock()
+		closed := s.closed
+		s.mu.Unlock()
+		if closed || time.Now().After(deadline) {
 			return false
 		}
 		select {
@@ -388,12 +394,23 @@ var attempts = []attempt{
 
 func (c *Client) establish(s *session) {
 	var err error
-	for _, at := range attempts {
+	for i := 0; i < len(attempts); i++ {
+		at := attempts[i]
 		if at.relayOnly && !c.hasTURN() {
 			continue
 		}
-		if err = c.dialSession(s, at); err == nil || c.ctx.Err() != nil {
+		if err = c.waitUp(); err != nil {
 			break
+		}
+		ctx, cancel := c.untilWoken(c.ctx)
+		err = c.dialSession(ctx, s, at)
+		slept := ctx.Err() != nil
+		cancel()
+		if err == nil || c.ctx.Err() != nil {
+			break
+		}
+		if slept {
+			i = -1 // the attempt was cut by a sleep, which says nothing about the network: from the first one again
 		}
 		c.cfg.Logf("connect: session to %s: %v; trying again", s.peer, err)
 	}
@@ -411,8 +428,8 @@ func (c *Client) establish(s *session) {
 }
 
 // dialSession 试一次：新的 agent、新的会话 id（对方当成新会话），失败了就异步拆掉以免阻塞下一轮。
-func (c *Client) dialSession(s *session, at attempt) (err error) {
-	ctx, cancel := context.WithTimeout(c.ctx, at.timeout)
+func (c *Client) dialSession(ctx context.Context, s *session, at attempt) (err error) {
+	ctx, cancel := context.WithTimeout(ctx, at.timeout)
 	defer cancel()
 	relay := at.relayOnly || c.cfg.ForceRelay
 	a, err := c.newAgent(at.nets, relay)

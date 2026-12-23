@@ -269,6 +269,13 @@ type Client struct {
 	readyOnce   sync.Once
 	probeCh     chan struct{} // 触发一次 WebSocket 存活探测（切网、offer 超时）
 	reconnectCh chan struct{} // 唤醒 loop 退避等待，切网后立刻重连
+
+	// wake.go
+	wakeMu   sync.Mutex // before mu
+	lastBeat time.Time  // under wakeMu
+	wokeCh   chan struct{} // closed (and replaced) when this process wakes from a long sleep
+	upCh     chan struct{} // closed while connected
+	downAt   time.Time     // when connected last went false
 }
 
 // envelope 是两台设备之间邮箱消息的 body。
@@ -303,8 +310,10 @@ func Start(cfg Config) (*Client, error) {
 		sessions: map[string]*session{}, toDevice: map[string]*session{},
 		accept: make(chan net.Conn, 16), ready: make(chan struct{}),
 		probeCh: make(chan struct{}, 1), reconnectCh: make(chan struct{}, 1),
+		lastBeat: time.Now().Round(0), wokeCh: make(chan struct{}), upCh: make(chan struct{}), downAt: time.Now(),
 	}
 	go c.loop()
+	go c.beat()
 	return c, nil
 }
 
@@ -381,8 +390,10 @@ func (c *Client) Rename(name string) error { return c.write(msg{T: "rename", Nam
 
 // NetworkChanged 在系统网络切换（Wi-Fi / 蜂窝 / 热点）时调用：立刻探测控制面 WebSocket 是否还活着
 // （半开假死会在 clientPongWait 内关掉并重连），若正处于重连退避期则立刻唤醒重连。
+// Sessions are checked too: one made on the old network ends within seconds, not at QUIC's 60 s idle timeout.
 func (c *Client) NetworkChanged() {
 	c.probeWS()
+	c.doubtSessions()
 	select {
 	case c.reconnectCh <- struct{}{}:
 	default:
@@ -426,7 +437,7 @@ func (c *Client) loop() {
 		start := time.Now()
 		err := c.run()
 		c.mu.Lock()
-		c.connected = false
+		c.setConnected(false)
 		if err != nil && c.ctx.Err() == nil {
 			c.lastErr = err.Error()
 		}
@@ -468,11 +479,14 @@ func (c *Client) run() error {
 	if d == nil {
 		d = &websocket.Dialer{HandshakeTimeout: 15 * time.Second, Proxy: http.ProxyFromEnvironment}
 	}
-	ws, _, err := d.DialContext(c.ctx, wsURL(c.id.Server), nil)
+	ctx, cancel := c.untilWoken(c.ctx)
+	defer cancel()
+	ws, _, err := d.DialContext(ctx, wsURL(c.id.Server), nil)
 	if err != nil {
 		return err
 	}
 	defer ws.Close()
+	defer context.AfterFunc(ctx, func() { ws.Close() })()
 	ws.SetReadLimit(maxFrame)
 	var ch msg
 	_ = ws.SetReadDeadline(time.Now().Add(authWait))
@@ -583,7 +597,8 @@ func (c *Client) run() error {
 		switch m.T {
 		case "hello":
 			c.mu.Lock()
-			c.connected, c.lastErr, c.ice = true, "", m.ICE
+			c.lastErr, c.ice = "", m.ICE
+			c.setConnected(true)
 			if m.Email != "" {
 				c.id.Email = m.Email
 			}

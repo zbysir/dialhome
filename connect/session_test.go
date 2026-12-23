@@ -143,7 +143,7 @@ func TestRelayOnlyAttemptConnectsFast(t *testing.T) {
 	t.Cleanup(sess.close)
 
 	t0 := time.Now()
-	if err := phone.dialSession(sess, attempt{
+	if err := phone.dialSession(context.Background(), sess, attempt{
 		nets:      []ice.NetworkType{ice.NetworkTypeUDP4},
 		timeout:   5 * time.Second,
 		relayOnly: true,
