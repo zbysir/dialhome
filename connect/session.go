@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/pion/ice/v4"
+	"github.com/pion/logging"
 	"github.com/pion/stun/v4"
 	"github.com/quic-go/quic-go"
 )
@@ -28,8 +29,8 @@ const (
 )
 
 const (
-	iceTimeout        = 30 * time.Second        // host 这边：从收到 offer 到 QUIC 连接可用（拨出方看 attempts）
-	maxSessions       = 64                      // host 上连进来的会话
+	iceTimeout        = 30 * time.Second // host 这边：从收到 offer 到 QUIC 连接可用（拨出方看 attempts）
+	maxSessions       = 64               // host 上连进来的会话
 	quicIdle          = 60 * time.Second
 	quicKeep          = 15 * time.Second
 	failedICE         = 25 * time.Second
@@ -161,6 +162,7 @@ func (c *Client) newAgent(nets []ice.NetworkType, relayOnly bool) (*ice.Agent, e
 		KeepaliveInterval:   &keep,
 		CheckInterval:       &checkInt,
 		STUNGatherTimeout:   &stunTO,
+		LoggerFactory:       iceLogs{logging.NewDefaultLoggerFactory(), c.cfg.Logf},
 	}
 	if relay {
 		// 纯 TURN 模式：不设 IPFilter / InterfaceFilter，让 pion 直接绑 0.0.0.0:0（走系统默认路由），

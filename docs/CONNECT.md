@@ -67,7 +67,7 @@
   `turn.secret`）。凭据有效期 2 小时，在线设备每 1 小时经 `hello` 自动刷新一次。
 - **不给内网中转**：目标是回环 / 私有 / 链路本地 / CGNAT 地址的一律拒。开放的 TURN 否则就是进 VPS 内网
   （包括云厂商的元数据接口）的门。
-- **防滥用配额**：默认每个账号最多 8 个并发 allocation、全局最多 500 个；单条 allocation 限速 5 MB/s（超速丢弃 UDP 包让 QUIC 自动降速）、累计流量上限 500 MB（读写合计）。均可通过环境变量调整。
+- **防滥用配额**：默认每个账号最多 48 个并发 allocation、全局最多 500 个；1 分钟没有任何数据的 allocation 自动收回（App 被杀掉时来不及归还，不收回要占 10 分钟）；单条 allocation 限速 5 MB/s（超速丢弃 UDP 包让 QUIC 自动降速）、累计流量上限 500 MB（读写合计）。均可通过环境变量调整。
 - 不给 `DIALHOME_TURN_PUBLIC_IP` 时只开 STUN，所有中转都拒：打不通的两台就连不上。
 
 ## 5. 设备之间：ICE + QUIC
@@ -106,7 +106,7 @@
 | `DIALHOME_TURN_SECRET` | TURN 凭据的密钥；不给就生成到数据目录的 `turn.secret` |
 | `DIALHOME_ICE_URLS` | 发给设备的 STUN / TURN 地址（逗号分隔），默认按 Connect 域名和上面的口拼 |
 | `DIALHOME_CONNECT_DOMAIN` | 设备连的 Connect 域名（比如 `connect.gerdr.dev`），默认就是 `DIALHOME_DOMAIN`。谷歌回调地址和 STUN / TURN 地址都用它；`/connect/` 不看 Host，前面那层把这个名字转进来就行 |
-| `DIALHOME_TURN_MAX_ALLOC_PER_ACCOUNT` | 单账号并发 TURN allocation 上限，默认 `8`（`< 0` 不限） |
+| `DIALHOME_TURN_MAX_ALLOC_PER_ACCOUNT` | 单账号并发 TURN allocation 上限，默认 `48`（`< 0` 不限） |
 | `DIALHOME_TURN_MAX_ALLOC` | 全局并发 TURN allocation 上限，默认 `500`（`< 0` 不限） |
 | `DIALHOME_TURN_RATE_MB` | 单条 TURN allocation 速率上限（MB/s），默认 `5`（`< 0` 不限） |
 | `DIALHOME_TURN_MAX_MB` | 单条 TURN allocation 累计流量上限（MB），默认 `500`（`< 0` 不限） |

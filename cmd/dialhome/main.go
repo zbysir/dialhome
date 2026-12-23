@@ -30,7 +30,7 @@
 //	                          只决定谷歌回调地址和发给设备的 STUN / TURN 地址；/connect/ 不看 Host，前面那层把这个名字转进来就行
 //	DIALHOME_TURN_LISTEN=off  这个进程不起 TURN，改由 `dialhome turn` 单独跑（docker swarm 里要这样：
 //	                          TURN 得看到设备的真实地址，只能用 host 网络，控制面又得在 Traefik 的 overlay 网络上）
-//	DIALHOME_TURN_MAX_ALLOC_PER_ACCOUNT   单个账号同时最多占几个 TURN allocation，默认 8（< 0 不限）
+//	DIALHOME_TURN_MAX_ALLOC_PER_ACCOUNT   单个账号同时最多占几个 TURN allocation，默认 48（< 0 不限）
 //	DIALHOME_TURN_MAX_ALLOC               全局同时最多几个 TURN allocation，默认 500（< 0 不限）
 //	DIALHOME_TURN_RATE_MB                 单条 TURN allocation 的速率上限（MB/s），默认 5（< 0 不限）
 //	DIALHOME_TURN_MAX_MB                  单条 TURN allocation 的累计流量上限（MB），默认 500（< 0 不限）

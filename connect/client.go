@@ -251,19 +251,19 @@ type Client struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	mu        sync.Mutex
-	ws        *websocket.Conn
-	wmu       sync.Mutex // gorilla 要求：同一时间只能有一个写者
-	connected bool
-	lastErr   string
-	removed   bool
-	devices   []DeviceInfo
-	ice       []ICEServer
-	pending   map[string]chan envelope
-	handlers  map[string]Handler
-	onChange  []func()
-	sessions  map[string]*session // 按会话 id（两个方向都有）
-	toDevice  map[string]*session // 拨出方：到每台设备的当前会话
+	mu          sync.Mutex
+	ws          *websocket.Conn
+	wmu         sync.Mutex // gorilla 要求：同一时间只能有一个写者
+	connected   bool
+	lastErr     string
+	removed     bool
+	devices     []DeviceInfo
+	ice         []ICEServer
+	pending     map[string]chan envelope
+	handlers    map[string]Handler
+	onChange    []func()
+	sessions    map[string]*session // 按会话 id（两个方向都有）
+	toDevice    map[string]*session // 拨出方：到每台设备的当前会话
 	accept      chan net.Conn
 	ready       chan struct{} // 收到第一个 hello 时关闭
 	readyOnce   sync.Once
@@ -271,8 +271,8 @@ type Client struct {
 	reconnectCh chan struct{} // 唤醒 loop 退避等待，切网后立刻重连
 
 	// wake.go
-	wakeMu   sync.Mutex // before mu
-	lastBeat time.Time  // under wakeMu
+	wakeMu   sync.Mutex    // before mu
+	lastBeat time.Time     // under wakeMu
 	wokeCh   chan struct{} // closed (and replaced) when this process wakes from a long sleep
 	upCh     chan struct{} // closed while connected
 	downAt   time.Time     // when connected last went false
@@ -481,7 +481,7 @@ func (c *Client) run() error {
 	}
 	ctx, cancel := c.untilWoken(c.ctx)
 	defer cancel()
-	ws, _, err := d.DialContext(ctx, wsURL(c.id.Server), nil)
+	ws, err := dialWS(ctx, d, wsURL(c.id.Server))
 	if err != nil {
 		return err
 	}
