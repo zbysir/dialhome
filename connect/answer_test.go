@@ -11,7 +11,7 @@ import (
 // is opened on it must end within seconds, and the next stream get through on a new session, not hang until ICE fails.
 func TestPathDiesUnnoticed(t *testing.T) {
 	if testing.Short() {
-		t.Skip("waits out answerWait")
+		t.Skip("waits out quietAfter")
 	}
 	g := newFakeGoogle(t)
 	srv := newServer(t, g)
@@ -46,7 +46,7 @@ func TestPathDiesUnnoticed(t *testing.T) {
 	}
 	// A session that answers is left alone
 	kept := phone.toDevice[host.Identity().Device]
-	time.Sleep(answerWait + time.Second)
+	time.Sleep(quietAfter + time.Second)
 	if err := echo(); err != nil || phone.toDevice[host.Identity().Device] != kept {
 		t.Fatalf("a live session was given up (%v)", err)
 	}
@@ -69,7 +69,7 @@ func TestPathDiesUnnoticed(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Logf("what hung ended after %v, a new stream got its answer after %v", ended, time.Since(t0))
-	if d := time.Since(t0); d > answerWait+4*time.Second {
+	if d := time.Since(t0); d > quietAfter+4*time.Second {
 		t.Fatalf("took %v", d)
 	}
 }

@@ -54,6 +54,7 @@ func (c *Client) checkWake() {
 
 func (c *Client) woke(gap time.Duration) {
 	c.cfg.Logf("connect: didn't run for %v", gap.Round(time.Second))
+	c.resetPaces()
 	if gap < goneAfter {
 		c.probeWS()
 		c.doubtSessions()
@@ -91,24 +92,14 @@ func (c *Client) woke(gap time.Duration) {
 }
 
 // doubtSessions: something happened that may have cut the sessions (a short sleep, another network). Only what comes
-// in from now on counts as a sign of life, and one that shows none is ended without waiting for somebody to use it.
+// in from now on counts as a sign of life (quiet).
 func (c *Client) doubtSessions() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for _, s := range c.toDevice {
 		s.mu.Lock()
-		up := s.qc != nil && !s.closed
-		if up {
-			s.doubt = time.Now().Add(staleDrain)
-		}
+		s.doubt = time.Now().Add(staleDrain)
 		s.mu.Unlock()
-		if up {
-			go func() {
-				if !s.heard(c.ctx) {
-					s.close()
-				}
-			}()
-		}
 	}
 }
 
@@ -120,6 +111,12 @@ func (c *Client) setConnected(up bool) {
 	c.connected = up
 	if up {
 		close(c.upCh)
+		close(c.newWS)
+		c.newWS = make(chan struct{})
+		// Without it no session could be made: one that is waited for needn't wait any longer
+		for _, p := range c.paces {
+			p.next = time.Time{}
+		}
 	} else {
 		c.upCh = make(chan struct{})
 		c.downAt = time.Now()

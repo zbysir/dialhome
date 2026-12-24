@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/pion/transport/v5"
 )
 
 const keyPEMType = "GERDR CONNECT KEY"
@@ -227,6 +228,7 @@ type Config struct {
 	ForceRelay bool
 	// Dialer：测试用。
 	Dialer *websocket.Dialer
+	net    transport.Net // tests: a bad network
 }
 
 // Status 是设置页上显示的东西。
@@ -267,13 +269,16 @@ type Client struct {
 	accept      chan net.Conn
 	ready       chan struct{} // 收到第一个 hello 时关闭
 	readyOnce   sync.Once
-	probeCh     chan struct{} // 触发一次 WebSocket 存活探测（切网、offer 超时）
+	probeCh     chan struct{}       // 触发一次 WebSocket 存活探测（切网、offer 超时）
+	spare       map[string]*session // being made beside a quiet one in toDevice (race.go)
+	paces       map[string]*pace
 	reconnectCh chan struct{} // 唤醒 loop 退避等待，切网后立刻重连
 
 	// wake.go
 	wakeMu   sync.Mutex    // before mu
 	lastBeat time.Time     // under wakeMu
 	wokeCh   chan struct{} // closed (and replaced) when this process wakes from a long sleep
+	newWS    chan struct{} // closed (and replaced) when a new control-plane connection is up
 	upCh     chan struct{} // closed while connected
 	downAt   time.Time     // when connected last went false
 }
@@ -307,7 +312,7 @@ func Start(cfg Config) (*Client, error) {
 	c := &Client{
 		cfg: cfg, id: id, priv: priv, ctx: ctx, cancel: cancel,
 		pending: map[string]chan envelope{}, handlers: map[string]Handler{},
-		sessions: map[string]*session{}, toDevice: map[string]*session{},
+		sessions: map[string]*session{}, toDevice: map[string]*session{}, spare: map[string]*session{}, paces: map[string]*pace{}, newWS: make(chan struct{}),
 		accept: make(chan net.Conn, 16), ready: make(chan struct{}),
 		probeCh: make(chan struct{}, 1), reconnectCh: make(chan struct{}, 1),
 		lastBeat: time.Now().Round(0), wokeCh: make(chan struct{}), upCh: make(chan struct{}), downAt: time.Now(),
@@ -390,9 +395,10 @@ func (c *Client) Rename(name string) error { return c.write(msg{T: "rename", Nam
 
 // NetworkChanged 在系统网络切换（Wi-Fi / 蜂窝 / 热点）时调用：立刻探测控制面 WebSocket 是否还活着
 // （半开假死会在 clientPongWait 内关掉并重连），若正处于重连退避期则立刻唤醒重连，正在拨号则立刻再拨一条。
-// Sessions are checked too: one made on the old network ends within seconds, not at QUIC's 60 s idle timeout.
+// Sessions are doubted too: one made on the old network is replaced within seconds, not at QUIC's 60 s idle timeout.
 func (c *Client) NetworkChanged() {
 	c.probeWS()
+	c.resetPaces()
 	c.doubtSessions()
 	select {
 	case c.reconnectCh <- struct{}{}:

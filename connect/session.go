@@ -76,9 +76,10 @@ type session struct {
 	onDone   func()
 	mu       sync.Mutex // tr / qc 由建会话的 goroutine 设置，close 来读
 	closed   bool
-	doubt    time.Time // signs of life before this don't count (doubtSessions)
-	// expecting: an expectAnswer is running
-	expecting atomic.Bool
+	doubt    time.Time     // signs of life before this don't count (doubtSessions)
+	quit     chan struct{} // closed by close
+	// open streams and callers waiting for a path: whether anybody needs this session (race.go)
+	streams, waiting atomic.Int32
 }
 
 // set 在 transport / 连接建好时记下来；这期间会话已经关了就返回 false（调用方再把刚建好的关掉）。
@@ -101,6 +102,9 @@ func (s *session) close() {
 	s.once.Do(func() {
 		s.mu.Lock()
 		s.closed = true
+		if s.quit != nil {
+			close(s.quit)
+		}
 		qc, tr, a := s.qc, s.tr, s.agent
 		s.mu.Unlock()
 		if qc != nil {
@@ -165,6 +169,7 @@ func (c *Client) newAgent(nets []ice.NetworkType, relayOnly bool) (*ice.Agent, e
 		KeepaliveInterval:   &keep,
 		CheckInterval:       &checkInt,
 		STUNGatherTimeout:   &stunTO,
+		Net:                 c.cfg.net,
 		LoggerFactory:       iceLogs{logging.NewDefaultLoggerFactory(), c.cfg.Logf},
 	}
 	if relay {
@@ -242,8 +247,8 @@ func (c *Client) Dial(ctx context.Context, device string) (net.Conn, error) {
 			return nil, err
 		}
 	}
-	go s.expectAnswer(c.cfg.Logf)
-	return &streamConn{Stream: st, qc: s.qc}, nil
+	s.streams.Add(1)
+	return &streamConn{Stream: st, qc: s.qc, done: sync.OnceFunc(func() { s.streams.Add(-1) })}, nil
 }
 
 // Reach 建好到某台设备的会话（已经有就直接返回），不开流。手机 App 先用它确认这条路通了，
@@ -277,22 +282,19 @@ func (c *Client) Path(device string) string {
 	return "direct"
 }
 
+// sessionTo returns a session to device that is being answered, making one if there is none. One that has gone quiet
+// is waited for, while race.go makes another: whichever answers first is returned.
 func (c *Client) sessionTo(ctx context.Context, device string) (*session, error) {
 	c.checkWake()
 	c.mu.Lock()
 	s := c.toDevice[device]
+	if n := c.spare[device]; s == nil && n != nil {
+		c.toDevice[device], s = n, n
+		delete(c.spare, device)
+	}
 	if s == nil {
-		s = &session{id: randToken(12), peer: device, ready: make(chan struct{})}
+		s = c.newOutgoing(device)
 		c.toDevice[device] = s
-		c.sessions[s.id] = s
-		s.onDone = func() {
-			c.mu.Lock()
-			if c.toDevice[device] == s {
-				delete(c.toDevice, device)
-			}
-			delete(c.sessions, s.id)
-			c.mu.Unlock()
-		}
 		c.mu.Unlock()
 		go c.establish(s)
 	} else {
@@ -306,51 +308,47 @@ func (c *Client) sessionTo(ctx context.Context, device string) (*session, error)
 	if s.err != nil {
 		return nil, s.err
 	}
-	select {
-	case <-s.qc.Context().Done():
-		s.close()
-		return c.sessionTo(ctx, device)
-	default:
-	}
-	if !s.heard(ctx) {
-		s.close()
-		return c.sessionTo(ctx, device)
-	}
-	return s, nil
-}
-
-// heard: has the other device answered lately, so a stream opened on this session will get through? A session can
-// be dead while nothing here knows yet: a phone's App put to sleep (Android's Doze cuts its network, the TURN
-// allocation and the NAT mapping go away) wakes with the session still "up", because QUIC's idle timeout (60 s) and
-// ICE's disconnected timer didn't run meanwhile. Streams opened on it then hang until those fire: the App sat on
-// "connecting" for a minute while a fresh session took 3 s. ICE keepalives cross every 2 s both ways on a live pair,
-// so nothing from the other side for 5 s means it's in doubt: wait up to 3 s for one (the keepalive that the waking
-// agent sends now gets its answer), else the caller makes a new session. Right after waking even that is fooled by
-// packets that had been waiting in the socket: wake.go.
-func (s *session) heard(ctx context.Context) bool {
-	s.mu.Lock()
-	a, doubt := s.agent, s.doubt
-	s.mu.Unlock()
-	if a == nil {
-		return false
-	}
-	deadline := time.Now().Add(3 * time.Second)
+	s.waiting.Add(1)
+	defer s.waiting.Add(-1)
 	for {
-		if l := lastHeard(a); time.Since(l) < 5*time.Second && l.After(doubt) {
-			return true
+		select {
+		case <-s.qc.Context().Done():
+			s.close()
+			return c.sessionTo(ctx, device)
+		default:
 		}
-		s.mu.Lock()
-		closed := s.closed
-		s.mu.Unlock()
-		if closed || time.Now().After(deadline) {
-			return false
+		if !s.quiet() {
+			return s, nil
 		}
 		select {
 		case <-ctx.Done():
-			return false
-		case <-time.After(100 * time.Millisecond):
+			return nil, ctx.Err()
+		case <-time.After(50 * time.Millisecond):
 		}
 	}
+}
+
+// newOutgoing: call with c.mu held.
+func (c *Client) newOutgoing(device string) *session {
+	s := &session{id: randToken(12), peer: device, ready: make(chan struct{}), quit: make(chan struct{})}
+	c.sessions[s.id] = s
+	s.onDone = func() {
+		c.mu.Lock()
+		if c.spare[device] == s {
+			delete(c.spare, device)
+		}
+		if c.toDevice[device] == s {
+			delete(c.toDevice, device)
+			// The one being made beside it takes over: a second one would only compete with it
+			if n := c.spare[device]; n != nil {
+				c.toDevice[device] = n
+				delete(c.spare, device)
+			}
+		}
+		delete(c.sessions, s.id)
+		c.mu.Unlock()
+	}
+	return s
 }
 
 // lastHeard is when the last packet came in on the session's path.
@@ -368,43 +366,6 @@ func lastHeard(a *ice.Agent) (t time.Time) {
 		}
 	}
 	return t
-}
-
-// answerWait: a session a stream was just opened on that hears nothing at all for this long is given up. ICE
-// keepalives come every 2 s, so two in a row went missing.
-const answerWait = 5 * time.Second
-
-// expectAnswer ends the session if nothing comes in after a stream was opened on it. heard can't tell when the path
-// went away only seconds before: it still counts as heard from, and what is opened on it then hangs until ICE fails,
-// 33 s later. On a phone the WebView's connections were all stuck in their TLS handshakes for that long, so the
-// page's retries had no connection left to go out on, and only killing the App helped. Ending the session ends them,
-// and the next one dials anew.
-func (s *session) expectAnswer(logf func(string, ...any)) {
-	if !s.expecting.CompareAndSwap(false, true) {
-		return
-	}
-	defer s.expecting.Store(false)
-	s.mu.Lock()
-	a := s.agent
-	s.mu.Unlock()
-	if a == nil {
-		return
-	}
-	opened := time.Now()
-	// Beats counted, not the clock: a process frozen meanwhile hasn't waited (wake.go deals with that)
-	const beat = 100 * time.Millisecond
-	for range int(answerWait / beat) {
-		select {
-		case <-s.qc.Context().Done():
-			return
-		case <-time.After(beat):
-		}
-		if lastHeard(a).After(opened) {
-			return
-		}
-	}
-	logf("connect: session to %s: nothing heard for %v after opening a stream; giving it up", s.peer, answerWait)
-	s.close()
 }
 
 // attempts：一次拨号按顺序怎么试。pion 的 controlling agent 会提名回应了检查的最好那一对，之后一直提名它，
@@ -448,28 +409,49 @@ func (c *Client) establish(s *session) {
 			break
 		}
 		ctx, cancel := c.untilWoken(c.ctx)
+		go func() {
+			select {
+			case <-s.quit: // no longer needed (race.go)
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
 		err = c.dialSession(ctx, s, at)
-		slept := ctx.Err() != nil
+		cut := ctx.Err() != nil
 		cancel()
-		if err == nil || c.ctx.Err() != nil {
+		if err == nil || c.ctx.Err() != nil || s.isClosed() {
 			break
 		}
-		if slept {
+		if cut {
 			i = -1 // the attempt was cut by a sleep, which says nothing about the network: from the first one again
+		} else if errors.Is(err, errSignal) {
+			i-- // nor does this
 		}
 		c.cfg.Logf("connect: session to %s: %v; trying again", s.peer, err)
+	}
+	if err == nil && s.isClosed() {
+		err = errors.New("closed")
 	}
 	if err != nil {
 		s.err = err
 		close(s.ready)
 		s.close()
+		c.mu.Lock()
+		delete(c.sessions, s.id) // dialSession may have put it back after a close from outside
+		c.mu.Unlock()
 		return
 	}
 	close(s.ready)
-	go func() {
-		<-s.qc.Context().Done()
-		s.close()
-	}()
+	c.watch(s)
+}
+
+// errSignal: the control plane's connection was replaced while an offer was out, and took the answer with it.
+var errSignal = errors.New("the connection to the Connect server was replaced meanwhile")
+
+func (s *session) isClosed() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closed
 }
 
 // dialSession 试一次：新的 agent、新的会话 id（对方当成新会话），失败了就异步拆掉以免阻塞下一轮。
@@ -515,6 +497,9 @@ func (c *Client) dialSession(ctx context.Context, s *session, at attempt) (err e
 		return err
 	}
 	// 先发 offer，它在路上时开始收集候选：邮箱保序，所以我们的候选到达时对方已经建好会话了。
+	c.mu.Lock()
+	replaced := c.newWS
+	c.mu.Unlock()
 	wait, err := c.start(s.peer, kindOffer, offer{SID: s.id, Ufrag: ufrag, Pwd: pwd, Relay: relay})
 	if err != nil {
 		return err
@@ -523,7 +508,19 @@ func (c *Client) dialSession(ctx context.Context, s *session, at attempt) (err e
 		return err
 	}
 	var ans answer
-	if err := wait(ctx, &ans); err != nil {
+	actx, acancel := context.WithCancel(ctx)
+	defer acancel()
+	go func() {
+		select {
+		case <-replaced:
+			acancel()
+		case <-actx.Done():
+		}
+	}()
+	if err := wait(actx, &ans); err != nil {
+		if ctx.Err() == nil && actx.Err() != nil {
+			return errSignal
+		}
 		if errors.Is(err, context.DeadlineExceeded) {
 			// 对方没回 offer：也可能是自己这条控制面 WebSocket 半开假死了，立刻探测一次。
 			c.probeWS()
@@ -713,7 +710,8 @@ func (a connectAddr) String() string  { return string(a) }
 // streamConn 把一条 QUIC 流包成 net.Conn。
 type streamConn struct {
 	*quic.Stream
-	qc *quic.Conn
+	qc   *quic.Conn
+	done func() // dialed streams: no longer open
 }
 
 func (s *streamConn) LocalAddr() net.Addr  { return s.qc.LocalAddr() }
@@ -721,6 +719,9 @@ func (s *streamConn) RemoteAddr() net.Addr { return s.qc.RemoteAddr() }
 
 // Close 两个方向都关（QUIC 流的 Close 只结束写的一侧，对方再写就写给了一个已经不在的读者）。
 func (s *streamConn) Close() error {
+	if s.done != nil {
+		s.done()
+	}
 	s.Stream.CancelRead(0)
 	return s.Stream.Close()
 }
