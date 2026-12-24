@@ -23,6 +23,7 @@
 | turn.go | STUN / TURN（pion/turn） |
 | client.go | 设备端：登录、身份文件、长连接、请求 / 应答 |
 | session.go | 设备之间：ICE + QUIC，`Dial` / `Listener` |
+| push.go | iPhone App 的推送中转（§8），和登录、打洞没有关系，只是放在同一个域名下 |
 | connecttest/ | 给别的仓库写测试用：真控制面 + 假 Google |
 
 ## 1. 谁能做什么（按「服务端已经被拿下」来设计）
@@ -131,7 +132,38 @@
 （家里那台 Mac 实测：Cloudflare / Google 的 STUN 都回，VPS 的 3478 不回，TURN 只能走 TCP），只有自己这台 STUN 的话
 它拿不到外网地址，两边明明都是能打洞的 NAT 也只能走中继。加上之后同一对机器直接打通。
 
-## 8. 还没做的
+## 8. 推送：iPhone App 的后台通知
+
+iOS 不让 App 在后台挂着连接（安卓 App 是那么收通知的），后台通知只有苹果推送（APNs）一条路。推送要用 App 开发者账号的
+钥匙签名，这把钥匙不能发到每个用户的电脑上，所以放在这里，电脑把通知交过来，这里签名转给苹果：
+
+```
+Gerdr（电脑）──POST /connect/push──▶ 这里 ──APNs──▶ iPhone 上的通知扩展（解密，换上标题和正文）
+```
+
+- **看不到内容**：`box` 是电脑用手机给它的钥匙加密的（AES-256-GCM），钥匙走手机和电脑自己的连接。这里和苹果看到的是：
+  手机的推送令牌、时间、密文多长。手机解不开时显示一句固定的话（`Gerdr 里有事等你，打开看看`），这句话写死在这里。
+- **不存东西、不用登录**：令牌由电脑保存，每次带来。知道令牌的人最多让那台手机弹出那句固定的话；按 IP 和按令牌各限每分钟 120 条。
+- **请求**：`{token, box, collapse?, lang?}`。`collapse` 相同的新通知顶掉旧的（同一个对话只留最新一条）。
+- **回答**：200 收下了；410 这个令牌不能用了（App 删了、不是这个 App 的），电脑该把它忘掉；429 太多；502 苹果没收下，过会儿再试。
+  苹果那边的故障绝不能回 410：电脑会把手机忘掉，之后一条都不推，也没人知道为什么。
+- **正式版还是开发版的令牌**自己看不出来，先推正式环境，苹果说 `BadDeviceToken` 再推测试环境。让 App 去猜的话，猜错了就是一条都收不到。
+- 每条留 24 小时：手机关机、没网时苹果替我们存着。
+
+用 `dialhome push` 单独跑一个进程，前面那层反代终止 TLS，把 `Host(connect.gerdr.dev) && Path(/connect/push)` 转进来（在 Traefik 里
+优先级要高过控制面那条 `PathPrefix(/connect/)`）。不并进中继那个进程：两边没有一点共用的东西，分开以后钥匙只在它自己手里，
+部署、升级、换钥匙也都不用重启中继（中继一重启，挂在上面的主机和 Connect 的设备都要断一次）。它不要数据目录，也不要谷歌登录。
+
+| 变量 | 意思 |
+|---|---|
+| `DIALHOME_PUSH_LISTEN` | 明文口，默认 `:8080` |
+| `DIALHOME_APNS_KEY` | 苹果开发者后台 Keys 里建的那把（APNs，Sandbox & Production）下载来的 `.p8`：文件路径，或者直接是它的内容 |
+| `DIALHOME_APNS_KEY_ID` / `DIALHOME_APNS_TEAM_ID` | 钥匙的 Key ID、开发者账号的 Team ID |
+| `DIALHOME_APNS_TOPIC` | App 的 bundle id |
+
+自己打包的 App（换了 bundle id 和开发者账号）要自己跑一份，配自己的钥匙，电脑上用 `GERDR_CONNECT_SERVER` 指过来。
+
+## 9. 还没做的
 
 - 手机（gomobile 把 `connect` 编进 App）、浏览器（浏览器照旧走 SNI 透传那条路，不打洞）。
 - 没有浏览器的机器的登录（OAuth device flow）。

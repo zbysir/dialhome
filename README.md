@@ -61,6 +61,7 @@ From then on, invite hosts in the admin page at `https://relay.example.com/`. Th
 | `DIALHOME_TURN_SECRET` | Key for TURN credentials; generated into `turn.secret` in the data directory when unset |
 | `DIALHOME_ICE_URLS` | STUN / TURN URLs handed to devices (comma separated), default built from the domain and port above |
 | `DIALHOME_CONNECT_DOMAIN` | The Connect name devices use (e.g. `connect.gerdr.dev`), default `DIALHOME_DOMAIN`; `DIALHOME_TURN_LISTEN=off` leaves TURN to a separate `dialhome turn` (host network, see docs/CONNECT.md §7) |
+| `DIALHOME_PUSH_LISTEN`, `DIALHOME_APNS_*` | For `dialhome push`, a process of its own: the push relay behind the iPhone App's notifications, which needs the App's Apple push key (docs/CONNECT.md §8) |
 
 The old `HERDR_RELAY_*` names from before the rename still work (the new one wins when both are set), and the old
 `~/.herdr-relay` directory is still used when it exists and the new one doesn't.

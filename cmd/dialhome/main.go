@@ -36,6 +36,13 @@
 //	DIALHOME_TURN_MAX_MB                  单条 TURN allocation 的累计流量上限（MB），默认 500（< 0 不限）
 //	DIALHOME_CONNECT_ALLOW                可选：允许登录的邮箱或 @domain（逗号分隔）；空 = 开放
 //	DIALHOME_CONNECT_DENY                 可选：禁止登录的邮箱或 @domain（逗号分隔）
+//
+// iPhone App 的后台通知（POST /connect/push，docs/CONNECT.md「推送」）由 `dialhome push` 单独跑，只看这几项：
+//
+//	DIALHOME_PUSH_LISTEN      明文口，默认 :8080，由前面那层反代终止 TLS 再把 /connect/push 转进来
+//	DIALHOME_APNS_KEY         苹果给的 .p8：文件路径，或者直接是它的内容（-----BEGIN PRIVATE KEY----- 开头）
+//	DIALHOME_APNS_KEY_ID / DIALHOME_APNS_TEAM_ID   钥匙的 Key ID、开发者账号的 Team ID
+//	DIALHOME_APNS_TOPIC       App 的 bundle id
 package main
 
 import (
@@ -80,6 +87,9 @@ type config struct {
 	TURNRateMB                    int64
 	TURNMaxMB                     int64
 	ConnectAllow, ConnectDeny     string
+
+	PushListen                                string
+	APNsKey, APNsKeyID, APNsTeamID, APNsTopic string
 }
 
 // connectDomain 是设备看到的 Connect 域名。
@@ -92,7 +102,8 @@ func (c config) connectDomain() string {
 
 var keys = []string{"domain", "listen", "dir", "tls_cert", "tls_key", "acme_email", "control_listen", "proxy_protocol",
 	"google_client_id", "google_client_secret", "turn_listen", "turn_public_ip", "turn_ports", "turn_secret", "ice_urls", "connect_domain",
-	"turn_max_alloc_per_account", "turn_max_alloc", "turn_rate_mb", "turn_max_mb", "connect_allow", "connect_deny"}
+	"turn_max_alloc_per_account", "turn_max_alloc", "turn_rate_mb", "turn_max_mb", "connect_allow", "connect_deny",
+	"push_listen", "apns_key", "apns_key_id", "apns_team_id", "apns_topic"}
 
 func load() config {
 	v := viper.New()
@@ -104,6 +115,7 @@ func load() config {
 	v.SetDefault("listen", ":443")
 	v.SetDefault("dir", defaultDir())
 	v.SetDefault("turn_listen", ":3478")
+	v.SetDefault("push_listen", ":8080")
 	return config{
 		Domain: strings.ToLower(strings.TrimSpace(v.GetString("domain"))),
 		Listen: v.GetString("listen"),
@@ -130,6 +142,12 @@ func load() config {
 		TURNMaxMB:           v.GetInt64("turn_max_mb"),
 		ConnectAllow:        v.GetString("connect_allow"),
 		ConnectDeny:         v.GetString("connect_deny"),
+
+		PushListen: v.GetString("push_listen"),
+		APNsKey:    strings.TrimSpace(v.GetString("apns_key")),
+		APNsKeyID:  strings.TrimSpace(v.GetString("apns_key_id")),
+		APNsTeamID: strings.TrimSpace(v.GetString("apns_team_id")),
+		APNsTopic:  strings.TrimSpace(v.GetString("apns_topic")),
 	}
 }
 
@@ -159,7 +177,7 @@ func main() {
 		Version:       version.Version,
 		RunE:          func(*cobra.Command, []string) error { return serve() },
 	}
-	root.AddCommand(inviteCmd(), hostsCmd(), removeCmd(), adminCmd(), turnCmd(), connectCmd())
+	root.AddCommand(inviteCmd(), hostsCmd(), removeCmd(), adminCmd(), turnCmd(), pushCmd(), connectCmd())
 	if err := root.Execute(); err != nil {
 		fmt.Fprintf(os.Stderr, "  ✗ %v\n", err)
 		os.Exit(1)
@@ -296,6 +314,25 @@ func startConnect(c config) (*connect.Server, error) {
 		AllowEmails: splitCSV(c.ConnectAllow), DenyEmails: splitCSV(c.ConnectDeny)}, nil
 }
 
+// push 是 iPhone App 的推送中转。四项缺一不可：少了哪项都要等到第一条通知才会从苹果那里得到一句拒绝。
+func (c config) push() (*connect.Push, error) {
+	if c.APNsKey == "" || c.APNsKeyID == "" || c.APNsTeamID == "" || c.APNsTopic == "" {
+		return nil, errors.New("要给 DIALHOME_APNS_KEY、DIALHOME_APNS_KEY_ID、DIALHOME_APNS_TEAM_ID、DIALHOME_APNS_TOPIC，缺一不可")
+	}
+	p8 := []byte(c.APNsKey)
+	if !strings.HasPrefix(c.APNsKey, "-----BEGIN") {
+		var err error
+		if p8, err = os.ReadFile(c.APNsKey); err != nil {
+			return nil, fmt.Errorf("读 DIALHOME_APNS_KEY 失败: %w", err)
+		}
+	}
+	key, err := connect.LoadPushKey(p8)
+	if err != nil {
+		return nil, fmt.Errorf("DIALHOME_APNS_KEY 不是苹果的 .p8: %w", err)
+	}
+	return &connect.Push{Key: key, KeyID: c.APNsKeyID, TeamID: c.APNsTeamID, Topic: c.APNsTopic}, nil
+}
+
 func (c config) turnSecret() ([]byte, error) {
 	if c.TURNSecret != "" {
 		return []byte(c.TURNSecret), nil
@@ -425,6 +462,32 @@ func turnCmd() *cobra.Command {
 				return err
 			}
 			select {}
+		},
+	}
+}
+
+// pushCmd 跑推送中转。它不并进中继那个进程：两边没有一点共用的东西，分开以后苹果的钥匙只在它自己手里，
+// 部署、升级、换钥匙也都不用重启中继（中继一重启，挂在上面的主机和 Connect 的设备都要断一次）。
+func pushCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "push",
+		Short: "只跑 iPhone App 后台通知的推送中转（POST " + connect.PushPath + "）",
+		Args:  cobra.NoArgs,
+		RunE: func(*cobra.Command, []string) error {
+			c := load()
+			p, err := c.push()
+			if err != nil {
+				return err
+			}
+			ln, err := net.Listen("tcp", c.PushListen)
+			if err != nil {
+				return fmt.Errorf("监听 %s 失败: %w", c.PushListen, err)
+			}
+			mux := http.NewServeMux()
+			mux.Handle(connect.PushPath, p)
+			log.Printf("dialhome %s 推送中转在 %s 上跑起来了，推给 %s", version.Version, c.PushListen, p.Topic)
+			srv := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second}
+			return srv.Serve(ln)
 		},
 	}
 }
