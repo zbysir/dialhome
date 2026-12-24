@@ -14,6 +14,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pion/ice/v4"
@@ -76,6 +77,8 @@ type session struct {
 	mu       sync.Mutex // tr / qc 由建会话的 goroutine 设置，close 来读
 	closed   bool
 	doubt    time.Time // signs of life before this don't count (doubtSessions)
+	// expecting: an expectAnswer is running
+	expecting atomic.Bool
 }
 
 // set 在 transport / 连接建好时记下来；这期间会话已经关了就返回 false（调用方再把刚建好的关掉）。
@@ -239,6 +242,7 @@ func (c *Client) Dial(ctx context.Context, device string) (net.Conn, error) {
 			return nil, err
 		}
 	}
+	go s.expectAnswer(c.cfg.Logf)
 	return &streamConn{Stream: st, qc: s.qc}, nil
 }
 
@@ -330,24 +334,9 @@ func (s *session) heard(ctx context.Context) bool {
 	if a == nil {
 		return false
 	}
-	// The nominated pair's stats, read live each time (GetSelectedCandidatePair hands out a copy whose candidates
-	// have new ids, so it can't be matched against the stats)
-	last := func() (t time.Time) {
-		for _, st := range a.GetCandidatePairsStats() {
-			if !st.Nominated {
-				continue
-			}
-			for _, x := range []time.Time{st.LastResponseTimestamp, st.LastRequestReceivedTimestamp, st.LastPacketReceivedTimestamp} {
-				if x.After(t) {
-					t = x
-				}
-			}
-		}
-		return t
-	}
 	deadline := time.Now().Add(3 * time.Second)
 	for {
-		if l := last(); time.Since(l) < 5*time.Second && l.After(doubt) {
+		if l := lastHeard(a); time.Since(l) < 5*time.Second && l.After(doubt) {
 			return true
 		}
 		s.mu.Lock()
@@ -362,6 +351,60 @@ func (s *session) heard(ctx context.Context) bool {
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
+}
+
+// lastHeard is when the last packet came in on the session's path.
+func lastHeard(a *ice.Agent) (t time.Time) {
+	// The nominated pair's stats, read live each time (GetSelectedCandidatePair hands out a copy whose candidates
+	// have new ids, so it can't be matched against the stats)
+	for _, st := range a.GetCandidatePairsStats() {
+		if !st.Nominated {
+			continue
+		}
+		for _, x := range []time.Time{st.LastResponseTimestamp, st.LastRequestReceivedTimestamp, st.LastPacketReceivedTimestamp} {
+			if x.After(t) {
+				t = x
+			}
+		}
+	}
+	return t
+}
+
+// answerWait: a session a stream was just opened on that hears nothing at all for this long is given up. ICE
+// keepalives come every 2 s, so two in a row went missing.
+const answerWait = 5 * time.Second
+
+// expectAnswer ends the session if nothing comes in after a stream was opened on it. heard can't tell when the path
+// went away only seconds before: it still counts as heard from, and what is opened on it then hangs until ICE fails,
+// 33 s later. On a phone the WebView's connections were all stuck in their TLS handshakes for that long, so the
+// page's retries had no connection left to go out on, and only killing the App helped. Ending the session ends them,
+// and the next one dials anew.
+func (s *session) expectAnswer(logf func(string, ...any)) {
+	if !s.expecting.CompareAndSwap(false, true) {
+		return
+	}
+	defer s.expecting.Store(false)
+	s.mu.Lock()
+	a := s.agent
+	s.mu.Unlock()
+	if a == nil {
+		return
+	}
+	opened := time.Now()
+	// Beats counted, not the clock: a process frozen meanwhile hasn't waited (wake.go deals with that)
+	const beat = 100 * time.Millisecond
+	for range int(answerWait / beat) {
+		select {
+		case <-s.qc.Context().Done():
+			return
+		case <-time.After(beat):
+		}
+		if lastHeard(a).After(opened) {
+			return
+		}
+	}
+	logf("connect: session to %s: nothing heard for %v after opening a stream; giving it up", s.peer, answerWait)
+	s.close()
 }
 
 // attempts：一次拨号按顺序怎么试。pion 的 controlling agent 会提名回应了检查的最好那一对，之后一直提名它，
