@@ -78,6 +78,7 @@ type session struct {
 	closed   bool
 	doubt    time.Time     // signs of life before this don't count (doubtSessions)
 	quit     chan struct{} // closed by close
+	reached  time.Time     // when the other side was last known to hear us (watch)
 	// open streams and callers waiting for a path: whether anybody needs this session (race.go)
 	streams, waiting atomic.Int32
 }
@@ -368,6 +369,16 @@ func lastHeard(a *ice.Agent) (t time.Time) {
 	return t
 }
 
+// lastAnswer is when the other device last answered one of our checks: they arrive there, and the answers here.
+func lastAnswer(a *ice.Agent) (t time.Time) {
+	for _, st := range a.GetCandidatePairsStats() {
+		if st.Nominated && st.LastResponseTimestamp.After(t) {
+			t = st.LastResponseTimestamp
+		}
+	}
+	return t
+}
+
 // attempts：一次拨号按顺序怎么试。pion 的 controlling agent 会提名回应了检查的最好那一对，之后一直提名它，
 // 不会换别的；如果这一对紧接着就不通了（Mac 自己的 IPv6 隐私地址、代理 TUN 和虚拟机网桥的地址都碰到过：
 // 测试里大约五个会话有一个建不起来），会话就建不起来。换一个新的 agent 从头来，通常能挑到能用的一对，
@@ -441,6 +452,9 @@ func (c *Client) establish(s *session) {
 		c.mu.Unlock()
 		return
 	}
+	s.mu.Lock()
+	s.reached = time.Now()
+	s.mu.Unlock()
 	close(s.ready)
 	c.watch(s)
 }

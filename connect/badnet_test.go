@@ -21,6 +21,7 @@ import (
 type badNet struct {
 	*stdnet.Net
 	noUDP, noTCP atomic.Bool
+	noOut        atomic.Int64 // sockets made up to this one still receive, but send nothing
 	forgotten    atomic.Int64 // UDP sockets made up to this one get nothing through any more (a NAT forgot them)
 	made         atomic.Int64
 	noNew        atomic.Int64 // when set, sockets made after this one get nothing through
@@ -74,7 +75,7 @@ func (c *badUDP) in(k int) bool {
 }
 
 func (c *badUDP) out(b []byte, send func([]byte) (int, error)) (int, error) {
-	if c.drops() {
+	if c.drops() || c.id <= c.n.noOut.Load() {
 		return len(b), nil
 	}
 	if d := c.n.delay.Load(); d > 0 {
@@ -315,6 +316,19 @@ func TestBadNetPathForgotten(t *testing.T) {
 	d := p.back(t, 20*time.Second)
 	t.Logf("RESULT back after %v", d)
 	if d > 8*time.Second {
+		t.Errorf("took %v", d)
+	}
+	p.report(t, 1, 1)
+}
+
+// Only what the phone sends gets lost: the computer's own checks keep coming in.
+func TestBadNetOneWay(t *testing.T) {
+	p := startBadPhone(t)
+	p.net.noOut.Store(p.net.made.Load())
+	time.Sleep(300 * time.Millisecond)
+	d := p.back(t, 60*time.Second)
+	t.Logf("RESULT back after %v", d)
+	if d > unreachedAfter+5*time.Second {
 		t.Errorf("took %v", d)
 	}
 	p.report(t, 1, 1)

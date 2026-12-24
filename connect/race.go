@@ -13,6 +13,7 @@ import "time"
 //
 // What keeps a bad network from drowning in new sessions:
 //   - Anything coming in is a sign of life. A line that is slow but moving is never suspected.
+//   - Only when what we send seems to get nowhere for unreachedAfter is that not enough (reach).
 //   - One spare per device, shared by everything that waits, however many streams.
 //   - The time between two spares doubles up to paceMax. Only a steady path, a network change or waking resets it.
 //   - No streams and nobody waiting: nothing is made.
@@ -22,8 +23,13 @@ const (
 	quietAfter = 4500 * time.Millisecond
 	// doubtGrace: in doubt (doubtSessions), how long to wait for a sign of life. The next keepalive is up to 2 s away.
 	doubtGrace = 2500 * time.Millisecond
-	paceMin    = time.Second
-	paceMax    = 15 * time.Second
+	// unreachedAfter: things still come in, but nothing shows that the other side hears us. Its own checks and
+	// retransmissions keep coming until its ICE fails, 33 s later. Five checks in a row unanswered.
+	unreachedAfter = 10 * time.Second
+	// reachedBytes: QUIC sends on only as we acknowledge, so this much coming in means our packets arrive.
+	reachedBytes = 16 << 10
+	paceMin      = time.Second
+	paceMax      = 15 * time.Second
 	// steadyAfter: a path that was fine for this long starts from paceMin again.
 	steadyAfter = 30 * time.Second
 )
@@ -42,16 +48,38 @@ func (c *Client) resetPaces() {
 // quiet: nothing came in on this session for too long.
 func (s *session) quiet() bool {
 	s.mu.Lock()
-	a, doubt := s.agent, s.doubt
+	a, doubt, reached := s.agent, s.doubt, s.reached
 	s.mu.Unlock()
 	if a == nil {
 		return true
 	}
-	last := lastHeard(a)
+	last, unwatched := lastHeard(a), reached.IsZero()
 	if !doubt.IsZero() && !last.After(doubt) {
 		last = doubt.Add(doubtGrace - quietAfter)
 	}
-	return time.Since(last) > quietAfter
+	if !doubt.IsZero() && !reached.After(doubt) {
+		reached = doubt.Add(doubtGrace - unreachedAfter)
+	}
+	return time.Since(last) > quietAfter || !unwatched && time.Since(reached) > unreachedAfter
+}
+
+// reach notes when what we send was last known to arrive.
+type reach struct {
+	answer time.Time
+	rtt    time.Duration
+	bytes  uint64
+}
+
+func (r *reach) look(s *session) {
+	st, answer := s.qc.ConnectionStats(), lastAnswer(s.agent)
+	// An answered check, an acknowledgement (each gives a new round-trip time), or more than was already on its way. On
+	// a slow line that is busy the answers come too late for ICE to count them, and there the last one tells
+	if answer.After(r.answer) || st.LatestRTT != r.rtt || st.BytesReceived-r.bytes > reachedBytes {
+		*r = reach{answer, st.LatestRTT, st.BytesReceived}
+		s.mu.Lock()
+		s.reached = time.Now()
+		s.mu.Unlock()
+	}
 }
 
 // watch looks after an established session until it ends.
@@ -59,6 +87,8 @@ func (c *Client) watch(s *session) {
 	t := time.NewTicker(250 * time.Millisecond)
 	defer t.Stop()
 	fine := time.Now()
+	var r reach
+	r.look(s)
 	for {
 		select {
 		case <-s.qc.Context().Done():
@@ -67,6 +97,7 @@ func (c *Client) watch(s *session) {
 		case <-t.C:
 		}
 		c.checkWake()
+		r.look(s)
 		if !s.quiet() {
 			if time.Since(fine) > steadyAfter {
 				c.mu.Lock()
