@@ -226,6 +226,10 @@ type Config struct {
 	Serve bool
 	// ForceRelay：只用 TURN 中继候选（调试中继；测试）。
 	ForceRelay bool
+	// OwnTURN：用户自己的 TURN（ownturn.go），nil = 只用控制面给的。之后可以用 SetOwnTURN 换。
+	OwnTURN *OwnTURN
+	// OnPath is told when a session this device dialed came up, or moved to another relay (Path, Relay). May be nil.
+	OnPath func(device string)
 	// Dialer：测试用。
 	Dialer *websocket.Dialer
 	net    transport.Net // tests: a bad network
@@ -261,6 +265,7 @@ type Client struct {
 	removed     bool
 	devices     []DeviceInfo
 	ice         []ICEServer
+	own         ownState // ownturn.go
 	pending     map[string]chan envelope
 	handlers    map[string]Handler
 	onChange    []func()
@@ -272,7 +277,8 @@ type Client struct {
 	probeCh     chan struct{}       // 触发一次 WebSocket 存活探测（切网、offer 超时）
 	spare       map[string]*session // being made beside a quiet one in toDevice (race.go)
 	paces       map[string]*pace
-	reconnectCh chan struct{} // 唤醒 loop 退避等待，切网后立刻重连
+	chosen      map[string]chosenRelay // by device: the relay found faster last (chooserelay.go)
+	reconnectCh chan struct{}          // 唤醒 loop 退避等待，切网后立刻重连
 
 	// wake.go
 	wakeMu   sync.Mutex    // before mu
@@ -312,13 +318,16 @@ func Start(cfg Config) (*Client, error) {
 	c := &Client{
 		cfg: cfg, id: id, priv: priv, ctx: ctx, cancel: cancel,
 		pending: map[string]chan envelope{}, handlers: map[string]Handler{},
-		sessions: map[string]*session{}, toDevice: map[string]*session{}, spare: map[string]*session{}, paces: map[string]*pace{}, newWS: make(chan struct{}),
+		sessions: map[string]*session{}, toDevice: map[string]*session{}, spare: map[string]*session{}, paces: map[string]*pace{}, chosen: map[string]chosenRelay{}, newWS: make(chan struct{}),
 		accept: make(chan net.Conn, 16), ready: make(chan struct{}),
 		probeCh: make(chan struct{}, 1), reconnectCh: make(chan struct{}, 1),
 		lastBeat: time.Now().Round(0), wokeCh: make(chan struct{}), upCh: make(chan struct{}), downAt: time.Now(),
 	}
 	go c.loop()
 	go c.beat()
+	if cfg.OwnTURN != nil {
+		c.SetOwnTURN(cfg.OwnTURN)
+	}
 	return c, nil
 }
 
@@ -397,6 +406,9 @@ func (c *Client) Rename(name string) error { return c.write(msg{T: "rename", Nam
 // （半开假死会在 clientPongWait 内关掉并重连），若正处于重连退避期则立刻唤醒重连，正在拨号则立刻再拨一条。
 // Sessions are doubted too: one made on the old network is replaced within seconds, not at QUIC's 60 s idle timeout.
 func (c *Client) NetworkChanged() {
+	c.mu.Lock()
+	clear(c.chosen) // another network, another faster relay
+	c.mu.Unlock()
 	c.probeWS()
 	c.resetPaces()
 	c.doubtSessions()

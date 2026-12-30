@@ -36,11 +36,13 @@ const (
 	quicKeep          = 15 * time.Second
 	failedICE         = 25 * time.Second
 	disconnected      = 8 * time.Second
-	stunGatherTimeout = 2 * time.Second         // 缩短不可达 / fake-IP STUN 的收集超时（pion 默认 5s）
-	checkInterval     = 80 * time.Millisecond   // 建链探测节奏（pion 默认 200ms）
-	srflxAcceptWait   = 200 * time.Millisecond  // STUN 打洞回包后等待直连的最小时间（pion 默认 500ms）
-	prflxAcceptWait   = 300 * time.Millisecond  // 对端探测先于信令到达时的等待时间（pion 默认 1000ms）
-	relayAcceptWait   = 1200 * time.Millisecond // 给直连候选 1.2s 优先机会，之后立刻接受 TURN（pion 默认 2s）
+	stunGatherTimeout = 2 * time.Second        // 缩短不可达 / fake-IP STUN 的收集超时（pion 默认 5s）
+	checkInterval     = 80 * time.Millisecond  // 建链探测节奏（pion 默认 200ms）
+	srflxAcceptWait   = 200 * time.Millisecond // STUN 打洞回包后等待直连的最小时间（pion 默认 500ms）
+	prflxAcceptWait   = 300 * time.Millisecond // 对端探测先于信令到达时的等待时间（pion 默认 1000ms）
+	// 只走中转的那一轮也等一下：一选定就不再检查别的候选对，慢一步的那台中转就换不过去了（chooserelay.go）
+	relayOnlyWait   = 500 * time.Millisecond
+	relayAcceptWait = 1200 * time.Millisecond // 给直连候选 1.2s 优先机会，之后立刻接受 TURN（pion 默认 2s）
 )
 
 type offer struct {
@@ -49,16 +51,24 @@ type offer struct {
 	Pwd   string `json:"pwd"`
 	// Relay 为 true 表示拨出方本轮只走 TURN 中继（跳过所有本地 IP 候选），兼容不认此字段的老版本 host。
 	Relay bool `json:"relay,omitempty"`
+	// Choose: the dialer can pick between the host's relays (chooserelay.go), so offer them all.
+	Choose bool `json:"choose,omitempty"`
 }
 
 type answer struct {
 	Ufrag string `json:"ufrag"`
 	Pwd   string `json:"pwd"`
+	// Probe: the host answers probes (chooserelay.go).
+	Probe bool `json:"probe,omitempty"`
+	// Relays: how many relays the host asks for an address on.
+	Relays int `json:"relays,omitempty"`
 }
 
 type candMsg struct {
 	SID string `json:"sid"`
 	C   string `json:"c"`
+	// Via names the relay a relay candidate is on.
+	Via string `json:"via,omitempty"`
 }
 
 // session 是这台设备和另一台之间的一条 ICE + QUIC 连接。
@@ -81,6 +91,14 @@ type session struct {
 	reached  time.Time     // when the other side was last known to hear us (watch)
 	// open streams and callers waiting for a path: whether anybody needs this session (race.go)
 	streams, waiting atomic.Int32
+	// chooserelay.go
+	net    *relayNet
+	via    map[string]string // the other side's relay candidates: address -> which relay
+	probes bool              // the host answers probes
+	probed atomic.Uint32
+	held   []ice.Candidate // the host's relay candidates, while hold
+	hold   bool
+	relays int
 }
 
 // set 在 transport / 连接建好时记下来；这期间会话已经关了就返回 false（调用方再把刚建好的关掉）。
@@ -124,10 +142,7 @@ func (s *session) close() {
 }
 
 func (c *Client) hasTURN() bool {
-	c.mu.Lock()
-	servers := c.ice
-	c.mu.Unlock()
-	for _, s := range servers {
+	for _, s := range c.iceServers(true) {
 		if s.Username == "" {
 			continue
 		}
@@ -140,10 +155,8 @@ func (c *Client) hasTURN() bool {
 	return false
 }
 
-func (c *Client) newAgent(nets []ice.NetworkType, relayOnly bool) (*ice.Agent, error) {
-	c.mu.Lock()
-	servers := c.ice
-	c.mu.Unlock()
+func (c *Client) newAgent(nets []ice.NetworkType, relayOnly, allRelays bool) (*ice.Agent, *relayNet, error) {
+	servers := c.iceServers(relayOnly || allRelays)
 	relay := relayOnly || c.cfg.ForceRelay
 	var urls []*stun.URI
 	for _, s := range servers {
@@ -159,49 +172,56 @@ func (c *Client) newAgent(nets []ice.NetworkType, relayOnly bool) (*ice.Agent, e
 			urls = append(urls, uri)
 		}
 	}
-	failed, disc, keep := failedICE, disconnected, 2*time.Second
-	stunTO, checkInt := stunGatherTimeout, checkInterval
-	cfg := &ice.AgentConfig{
-		Urls:                urls,
-		NetworkTypes:        nets,
-		MulticastDNSMode:    ice.MulticastDNSModeDisabled,
-		FailedTimeout:       &failed,
-		DisconnectedTimeout: &disc,
-		KeepaliveInterval:   &keep,
-		CheckInterval:       &checkInt,
-		STUNGatherTimeout:   &stunTO,
-		Net:                 c.cfg.net,
-		LoggerFactory:       iceLogs{logging.NewDefaultLoggerFactory(), c.cfg.Logf},
+	rn, err := newRelayNet(c.cfg.net, urls)
+	if err != nil {
+		return nil, nil, err
+	}
+	opts := []ice.AgentOption{
+		ice.WithUrls(urls),
+		ice.WithNetworkTypes(nets),
+		ice.WithMulticastDNSMode(ice.MulticastDNSModeDisabled),
+		ice.WithFailedTimeout(failedICE),
+		ice.WithDisconnectedTimeout(disconnected),
+		ice.WithKeepaliveInterval(2 * time.Second),
+		ice.WithCheckInterval(checkInterval),
+		ice.WithSTUNGatherTimeout(stunGatherTimeout),
+		ice.WithNet(rn),
+		ice.WithProxyDialer(rn),
+		ice.WithRemoteIPFilter(rn.known),
+		ice.WithLoggerFactory(iceLogs{logging.NewDefaultLoggerFactory(), c.cfg.Logf}),
+		ice.WithRenomination(ice.DefaultNominationValueGenerator()), // chooserelay.go
 	}
 	if relay {
 		// 纯 TURN 模式：不设 IPFilter / InterfaceFilter，让 pion 直接绑 0.0.0.0:0（走系统默认路由），
-		// 无论本机有多少个虚拟/VPN/多网 IP 都只占 1 套 UDP+TCP allocation，且 RelayAcceptanceMinWait 自动为 0。
-		cfg.CandidateTypes = []ice.CandidateType{ice.CandidateTypeRelay}
+		// 无论本机有多少个虚拟/VPN/多网 IP 都只占 1 套 UDP+TCP allocation。
+		opts = append(opts, ice.WithCandidateTypes([]ice.CandidateType{ice.CandidateTypeRelay}),
+			ice.WithRelayAcceptanceMinWait(relayOnlyWait))
 	} else {
-		srflxWait, prflxWait, relayWait := srflxAcceptWait, prflxAcceptWait, relayAcceptWait
-		cfg.CandidateTypes = []ice.CandidateType{ice.CandidateTypeHost, ice.CandidateTypeServerReflexive, ice.CandidateTypeRelay}
-		cfg.SrflxAcceptanceMinWait = &srflxWait
-		cfg.PrflxAcceptanceMinWait = &prflxWait
-		cfg.RelayAcceptanceMinWait = &relayWait
-		// 链路本地 IPv6（fe80::）过不了路由器，而且在有虚拟机网桥的 Mac 上，同一个 fe80 地址会出现在好几个网卡上：
-		// 用它的候选对被选中后几秒就断（测试里大约五次有一次连不上）。全局地址和私有地址已经覆盖了所有真实的路径。
-		// 198.18.0.0/15（RFC 2544）是代理 TUN 用来分配假 IP 的网段：外部设备连不到它，放进候选只会干扰选路并让 STUN/TURN 占用翻倍。
-		cfg.IPFilter = func(ip net.IP) bool { return !ip.IsLinkLocalUnicast() && !isFakeIP(ip) }
-		// 虚拟机和容器的网桥（OrbStack、Docker Desktop、Parallels、UTM）只通到本机里的客户机。
-		cfg.InterfaceFilter = func(name string) bool {
-			return !strings.HasPrefix(name, "bridge") && !strings.HasPrefix(name, "vmenet") && !strings.HasPrefix(name, "docker") &&
-				!strings.HasPrefix(name, "veth") && !strings.HasPrefix(name, "vnic")
-		}
+		opts = append(opts,
+			ice.WithCandidateTypes([]ice.CandidateType{ice.CandidateTypeHost, ice.CandidateTypeServerReflexive, ice.CandidateTypeRelay}),
+			ice.WithSrflxAcceptanceMinWait(srflxAcceptWait),
+			ice.WithPrflxAcceptanceMinWait(prflxAcceptWait),
+			ice.WithRelayAcceptanceMinWait(relayAcceptWait),
+			// 链路本地 IPv6（fe80::）过不了路由器，而且在有虚拟机网桥的 Mac 上，同一个 fe80 地址会出现在好几个网卡上：
+			// 用它的候选对被选中后几秒就断（测试里大约五次有一次连不上）。全局地址和私有地址已经覆盖了所有真实的路径。
+			// 198.18.0.0/15（RFC 2544）是代理 TUN 用来分配假 IP 的网段：外部设备连不到它，放进候选只会干扰选路并让 STUN/TURN 占用翻倍。
+			ice.WithIPFilter(func(ip net.IP) bool { return !ip.IsLinkLocalUnicast() && !isFakeIP(ip) }),
+			// 虚拟机和容器的网桥（OrbStack、Docker Desktop、Parallels、UTM）只通到本机里的客户机。
+			ice.WithInterfaceFilter(func(name string) bool {
+				return !strings.HasPrefix(name, "bridge") && !strings.HasPrefix(name, "vmenet") && !strings.HasPrefix(name, "docker") &&
+					!strings.HasPrefix(name, "veth") && !strings.HasPrefix(name, "vnic")
+			}))
 	}
-	return ice.NewAgent(cfg)
+	a, err := ice.NewAgentWithOptions(opts...)
+	return a, rn, err
 }
 
 // trickle 边收集边把这边的候选地址发给对方。
-func (c *Client) trickle(a *ice.Agent, peer, sid string) error {
+func (c *Client) trickle(a *ice.Agent, rn *relayNet, peer, sid string) error {
 	return a.OnCandidate(func(cand ice.Candidate) {
 		m := candMsg{SID: sid}
 		if cand != nil {
-			m.C = cand.Marshal()
+			m.C, m.Via = cand.Marshal(), c.relayOf(rn, cand)
 		}
 		_ = c.notify(peer, kindCand, m)
 	})
@@ -224,7 +244,20 @@ func (c *Client) onCandidate(from string, d json.RawMessage) {
 	}
 	s.mu.Lock()
 	a := s.agent
+	if m.Via != "" {
+		if s.via == nil {
+			s.via = map[string]string{}
+		}
+		s.via[candAddr(cand)] = m.Via
+	}
+	// The host's other addresses on the same IP wait too: ICE would refuse them
+	if s.hold && a != nil && (m.Via != "" || !s.net.known(net.ParseIP(cand.Address()))) {
+		s.net.hold(cand.Address())
+		s.held = append(s.held, cand)
+		a = nil
+	}
 	s.mu.Unlock()
+	s.release(false)
 	if a != nil {
 		_ = a.AddRemoteCandidate(cand)
 	}
@@ -277,7 +310,8 @@ func (c *Client) Path(device string) string {
 	if err != nil || p == nil {
 		return ""
 	}
-	if p.Local.Type() == ice.CandidateTypeRelay || p.Remote.Type() == ice.CandidateTypeRelay {
+	// c.relayVia: a relay's address can also have been learnt from a packet, which doesn't say it is a relay
+	if p.Local.Type() == ice.CandidateTypeRelay || p.Remote.Type() == ice.CandidateTypeRelay || c.relayVia(s) != "" {
 		return "relay"
 	}
 	return "direct"
@@ -456,6 +490,10 @@ func (c *Client) establish(s *session) {
 	s.reached = time.Now()
 	s.mu.Unlock()
 	close(s.ready)
+	c.pathChanged(s)
+	if s.probes {
+		go c.chooseRelay(s)
+	}
 	c.watch(s)
 }
 
@@ -473,7 +511,7 @@ func (c *Client) dialSession(ctx context.Context, s *session, at attempt) (err e
 	ctx, cancel := context.WithTimeout(ctx, at.timeout)
 	defer cancel()
 	relay := at.relayOnly || c.cfg.ForceRelay
-	a, err := c.newAgent(at.nets, relay)
+	a, rn, err := c.newAgent(at.nets, at.relayOnly, false)
 	if err != nil {
 		return err
 	}
@@ -483,7 +521,7 @@ func (c *Client) dialSession(ctx context.Context, s *session, at attempt) (err e
 	c.sessions[s.id] = s
 	c.mu.Unlock()
 	s.mu.Lock()
-	s.agent = a
+	s.agent, s.net, s.via, s.held, s.hold, s.relays = a, rn, nil, nil, true, 0
 	s.mu.Unlock()
 	var tr *quic.Transport
 	defer func() {
@@ -503,7 +541,7 @@ func (c *Client) dialSession(ctx context.Context, s *session, at attempt) (err e
 			}(tr, a)
 		}
 	}()
-	if err := c.trickle(a, s.peer, s.id); err != nil {
+	if err := c.trickle(a, rn, s.peer, s.id); err != nil {
 		return err
 	}
 	ufrag, pwd, err := a.GetLocalUserCredentials()
@@ -514,7 +552,7 @@ func (c *Client) dialSession(ctx context.Context, s *session, at attempt) (err e
 	c.mu.Lock()
 	replaced := c.newWS
 	c.mu.Unlock()
-	wait, err := c.start(s.peer, kindOffer, offer{SID: s.id, Ufrag: ufrag, Pwd: pwd, Relay: relay})
+	wait, err := c.start(s.peer, kindOffer, offer{SID: s.id, Ufrag: ufrag, Pwd: pwd, Relay: relay, Choose: true})
 	if err != nil {
 		return err
 	}
@@ -541,6 +579,8 @@ func (c *Client) dialSession(ctx context.Context, s *session, at attempt) (err e
 		}
 		return fmt.Errorf("the other device didn't answer: %w", err)
 	}
+	s.probes = ans.Probe
+	s.expectRelays(a, ans.Relays)
 	conn, err := a.Dial(ctx, ans.Ufrag, ans.Pwd)
 	if err != nil {
 		return fmt.Errorf("no path to the other device: %w", err)
@@ -609,17 +649,17 @@ func (c *Client) onOffer(from string, e envelope) {
 	}
 	// 对方要求纯 TURN 兜底且这边也有 TURN：同步用纯 TURN UDP4，避开本机任何坏 IP 和多网卡重复分配；
 	// 否则两种地址族都开，候选对只在同一族里配，由拨出方决定本次用哪些网络。
-	relayOnly := c.cfg.ForceRelay || (o.Relay && c.hasTURN())
+	relayOnly := o.Relay && c.hasTURN()
 	nets := []ice.NetworkType{ice.NetworkTypeUDP4, ice.NetworkTypeUDP6}
-	if relayOnly {
+	if relayOnly || c.cfg.ForceRelay {
 		nets = []ice.NetworkType{ice.NetworkTypeUDP4}
 	}
-	a, err := c.newAgent(nets, relayOnly) // 自己会拿 c.mu
+	a, rn, err := c.newAgent(nets, relayOnly, o.Choose) // 自己会拿 c.mu
 	if err != nil {
 		c.respond(from, e, nil, err)
 		return
 	}
-	s := &session{id: o.SID, peer: from, agent: a, ready: make(chan struct{}), incoming: true}
+	s := &session{id: o.SID, peer: from, agent: a, net: rn, ready: make(chan struct{}), incoming: true}
 	s.onDone = func() {
 		c.mu.Lock()
 		delete(c.sessions, s.id)
@@ -628,7 +668,7 @@ func (c *Client) onOffer(from string, e envelope) {
 	c.mu.Lock()
 	c.sessions[o.SID] = s
 	c.mu.Unlock()
-	if err := c.trickle(a, from, o.SID); err != nil {
+	if err := c.trickle(a, rn, from, o.SID); err != nil {
 		s.close()
 		c.respond(from, e, nil, err)
 		return
@@ -639,7 +679,7 @@ func (c *Client) onOffer(from string, e envelope) {
 		c.respond(from, e, nil, err)
 		return
 	}
-	c.respond(from, e, answer{Ufrag: ufrag, Pwd: pwd}, nil)
+	c.respond(from, e, answer{Ufrag: ufrag, Pwd: pwd, Probe: true, Relays: c.relayCount(relayOnly || o.Choose)}, nil)
 	if err := a.GatherCandidates(); err != nil {
 		s.close()
 		return
@@ -676,6 +716,7 @@ func (c *Client) serveSession(s *session, o offer) {
 		qc.CloseWithError(0, "")
 		return
 	}
+	go c.answerProbes(s)
 	for {
 		st, err := qc.AcceptStream(c.ctx)
 		if err != nil {
